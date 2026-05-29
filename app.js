@@ -426,7 +426,7 @@ const state = {
     phaseOffset: 0,
     cycleSeconds: 28.434,
     actionStartRatio: 0,
-    actionEndRatio: 0.86,
+    actionEndRatio: 0.78,
     alignX: -0.12,
     alignY: 0.02,
     scaleX: 0.82,
@@ -697,6 +697,113 @@ function getVideoContainRect(video, width, height) {
     width: drawWidth,
     height: drawHeight,
   };
+}
+
+const standardVideoDisplayCrop = Object.freeze({
+  x: 0.12,
+  y: 0.055,
+  width: 0.76,
+  height: 0.86,
+});
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function resolveVideoCrop(crop) {
+  const source = crop || { x: 0, y: 0, width: 1, height: 1 };
+  const x = clamp(source.x ?? 0, 0, 0.94);
+  const y = clamp(source.y ?? 0, 0, 0.94);
+  return {
+    x,
+    y,
+    width: clamp(source.width ?? 1, 0.2, 1 - x),
+    height: clamp(source.height ?? 1, 0.2, 1 - y),
+  };
+}
+
+function getVideoContainCroppedRect(video, width, height, crop = null) {
+  const videoWidth = video.videoWidth || 16;
+  const videoHeight = video.videoHeight || 9;
+  const safeCrop = resolveVideoCrop(crop);
+  const sourceWidth = videoWidth * safeCrop.width;
+  const sourceHeight = videoHeight * safeCrop.height;
+  const scale = Math.min(width / sourceWidth, height / sourceHeight);
+  const drawWidth = sourceWidth * scale;
+  const drawHeight = sourceHeight * scale;
+  return {
+    x: (width - drawWidth) / 2,
+    y: (height - drawHeight) / 2,
+    width: drawWidth,
+    height: drawHeight,
+    crop: safeCrop,
+    sourceX: videoWidth * safeCrop.x,
+    sourceY: videoHeight * safeCrop.y,
+    sourceWidth,
+    sourceHeight,
+  };
+}
+
+function drawVideoContainCropped(ctx, video, width, height, crop = null) {
+  const rect = getVideoContainCroppedRect(video, width, height, crop);
+  ctx.drawImage(
+    video,
+    rect.sourceX,
+    rect.sourceY,
+    rect.sourceWidth,
+    rect.sourceHeight,
+    rect.x,
+    rect.y,
+    rect.width,
+    rect.height
+  );
+  return rect;
+}
+
+function pointToCropDisplay(point, crop) {
+  return [(point[0] - crop.x) / crop.width, (point[1] - crop.y) / crop.height];
+}
+
+function pointFromCropDisplay(point, crop) {
+  return [crop.x + point[0] * crop.width, crop.y + point[1] * crop.height];
+}
+
+function poseToCropDisplay(pose, crop) {
+  return Object.fromEntries(Object.entries(pose).map(([key, point]) => [key, pointToCropDisplay(point, crop)]));
+}
+
+function landmarksToCropDisplay(landmarks, crop) {
+  return landmarks.map((landmark) => ({
+    ...landmark,
+    x: (landmark.x - crop.x) / crop.width,
+    y: (landmark.y - crop.y) / crop.height,
+  }));
+}
+
+function keepStandardVideoInActionWindow(video) {
+  if (!video || !Number.isFinite(video.duration) || video.duration <= 0.5) return;
+  const start = video.duration * state.standard.actionStartRatio;
+  const end = video.duration * state.standard.actionEndRatio;
+  if (video.currentTime >= end || video.currentTime < start - 0.15) {
+    try {
+      video.currentTime = start;
+    } catch (error) {
+      // Seeking may fail before metadata settles; the next draw tick will retry.
+    }
+  }
+}
+
+function maskStandardVideoWatermarks(ctx, rect) {
+  ctx.save();
+  ctx.fillStyle = "rgba(17, 25, 20, 0.62)";
+  ctx.fillRect(rect.x, rect.y + rect.height * 0.9, rect.width, rect.height * 0.1);
+
+  const gradient = ctx.createLinearGradient(0, rect.y + rect.height * 0.8, 0, rect.y + rect.height);
+  gradient.addColorStop(0, "rgba(17,25,20,0)");
+  gradient.addColorStop(1, "rgba(17,25,20,0.66)");
+  ctx.fillStyle = gradient;
+  ctx.fillRect(rect.x, rect.y + rect.height * 0.78, rect.width, rect.height * 0.22);
+  ctx.restore();
 }
 
 function skeletonPoints(width, height, t, pose = "cloud") {
@@ -1338,18 +1445,24 @@ function drawStandardCanvas(canvas, t) {
   const standardVideo = $("#standardVideo");
   const useVideoStandard = state.selectedMove.id === "yunshou" && standardVideo && standardVideo.readyState >= 2;
   if (useVideoStandard) {
+    keepStandardVideoInActionWindow(standardVideo);
     ctx.fillStyle = "#111914";
     ctx.fillRect(0, 0, width, height);
-    const videoRect = drawVideoContain(ctx, standardVideo, width, height);
+    const videoRect = drawVideoContainCropped(ctx, standardVideo, width, height, standardVideoDisplayCrop);
     ctx.fillStyle = "rgba(16, 23, 18, 0.34)";
     ctx.fillRect(videoRect.x, videoRect.y, videoRect.width, videoRect.height);
+    maskStandardVideoWatermarks(ctx, videoRect);
     drawSoftGrid(ctx, width, height);
 
     const standardLandmarks = getBakedYunshouLandmarks(standardVideo);
     if (standardLandmarks) {
+      const displayLandmarks = landmarksToCropDisplay(standardLandmarks, videoRect.crop);
       ctx.save();
       ctx.translate(videoRect.x, videoRect.y);
-      drawPoseLandmarks(ctx, standardLandmarks, videoRect.width, videoRect.height, {
+      ctx.beginPath();
+      ctx.rect(0, 0, videoRect.width, videoRect.height);
+      ctx.clip();
+      drawPoseLandmarks(ctx, displayLandmarks, videoRect.width, videoRect.height, {
         mirror: false,
         line: "rgba(246,232,196,0.94)",
         dot: "#f0bb4c",
@@ -1364,7 +1477,7 @@ function drawStandardCanvas(canvas, t) {
       ctx.save();
       ctx.fillStyle = "rgba(255,255,255,0.88)";
       ctx.font = "13px Microsoft YaHei, Arial";
-      ctx.fillText("预制标准骨架", videoRect.x + 14, videoRect.y + videoRect.height - 18);
+      ctx.fillText("预制标准骨架", videoRect.x + 14, videoRect.y + 24);
       ctx.restore();
     } else {
       ctx.save();
@@ -1820,6 +1933,7 @@ function prepareStandardVideo(reset = false) {
 function playStandardVideo(reset = false) {
   const video = $("#standardVideo");
   if (!video) return;
+  video.loop = false;
   if (state.selectedMove.id !== "yunshou") {
     video.pause();
     if (state.audio.mode === "standard") stopMusic(false);
@@ -1876,7 +1990,7 @@ function cloneFrames(frames) {
   }));
 }
 
-const calibrationFrameTimes = [0, 0.07, 0.14, 0.21, 0.29, 0.36, 0.43, 0.5, 0.57, 0.64, 0.71, 0.79, 0.86, 0.93, 1];
+const calibrationFrameTimes = Array.from({ length: 21 }, (_, index) => Number((index / 20).toFixed(2)));
 const standardCalibrationVersion = 2;
 
 function poseAtFromFrames(frames, time) {
@@ -1987,16 +2101,23 @@ function drawCalibrationCanvas() {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = "#111914";
   ctx.fillRect(0, 0, width, height);
-  const videoRect = video.readyState >= 2 ? drawVideoContain(ctx, video, width, height) : getVideoContainRect(video, width, height);
+  const videoRect =
+    video.readyState >= 2
+      ? drawVideoContainCropped(ctx, video, width, height, standardVideoDisplayCrop)
+      : getVideoContainCroppedRect(video, width, height, standardVideoDisplayCrop);
   state.calibration.videoRect = videoRect;
   ctx.fillStyle = "rgba(16,23,18,0.24)";
   ctx.fillRect(videoRect.x, videoRect.y, videoRect.width, videoRect.height);
   drawSoftGrid(ctx, width, height);
 
   const frame = state.calibration.frames[state.calibration.frameIndex];
-  const landmarks = landmarksFromPose(frame.p);
+  const displayPose = poseToCropDisplay(frame.p, videoRect.crop);
+  const landmarks = landmarksFromPose(displayPose);
   ctx.save();
   ctx.translate(videoRect.x, videoRect.y);
+  ctx.beginPath();
+  ctx.rect(0, 0, videoRect.width, videoRect.height);
+  ctx.clip();
   drawPoseLandmarks(ctx, landmarks, videoRect.width, videoRect.height, {
     mirror: false,
     line: "rgba(246,232,196,0.94)",
@@ -2011,8 +2132,9 @@ function drawCalibrationCanvas() {
   calibrationPointKeys.forEach((key) => {
     const point = frame.p[key];
     if (!point) return;
-    const x = videoRect.x + point[0] * videoRect.width;
-    const y = videoRect.y + point[1] * videoRect.height;
+    const [displayX, displayY] = pointToCropDisplay(point, videoRect.crop);
+    const x = videoRect.x + displayX * videoRect.width;
+    const y = videoRect.y + displayY * videoRect.height;
     ctx.beginPath();
     ctx.fillStyle = key === state.calibration.selectedKey ? "#151914" : "rgba(255,255,255,0.92)";
     ctx.strokeStyle = "#f0bb4c";
@@ -2044,8 +2166,9 @@ function nearestCalibrationKey(point) {
   calibrationPointKeys.forEach((key) => {
     const value = frame.p[key];
     if (!value) return;
-    const x = rect.x + value[0] * rect.width;
-    const y = rect.y + value[1] * rect.height;
+    const [displayX, displayY] = pointToCropDisplay(value, rect.crop || resolveVideoCrop(null));
+    const x = rect.x + displayX * rect.width;
+    const y = rect.y + displayY * rect.height;
     const label = calibrationPointLabels[key] || "";
     const labelHit =
       point.x >= x + 6 &&
@@ -2066,8 +2189,10 @@ function updateCalibrationPoint(event) {
   const frame = state.calibration.frames[state.calibration.frameIndex];
   if (!rect || !frame || !state.calibration.draggingKey) return;
   const point = canvasEventPoint(event);
-  const x = Math.max(-0.18, Math.min(1.18, (point.x - rect.x) / rect.width));
-  const y = Math.max(-0.08, Math.min(1.12, (point.y - rect.y) / rect.height));
+  const local = [(point.x - rect.x) / rect.width, (point.y - rect.y) / rect.height];
+  const [sourceX, sourceY] = pointFromCropDisplay(local, rect.crop || resolveVideoCrop(null));
+  const x = Math.max(-0.18, Math.min(1.18, sourceX));
+  const y = Math.max(-0.08, Math.min(1.12, sourceY));
   frame.p[state.calibration.draggingKey] = [x, y];
   state.calibration.selectedKey = state.calibration.draggingKey;
   drawCalibrationCanvas();
@@ -2902,6 +3027,7 @@ function bindEvents() {
   $("#standardSmaller").addEventListener("click", () => scaleStandardSkeleton(-0.04));
   $("#standardBigger").addEventListener("click", () => scaleStandardSkeleton(0.04));
   $("#openCalibration").addEventListener("click", openCalibration);
+  $("#openCalibrationQuick").addEventListener("click", openCalibration);
   $("#closeCalibration").addEventListener("click", closeCalibration);
   $("#saveCalibration").addEventListener("click", saveCalibration);
   $("#resetCalibration").addEventListener("click", () => {

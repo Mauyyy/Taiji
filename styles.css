@@ -5511,3 +5511,29 @@ body::after {
   overflow: auto !important;
   padding-right: 4px;
 }
+
+.training-standard-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.training-calibration-button {
+  border-color: rgba(182, 138, 53, 0.32);
+  background: rgba(255, 253, 247, 0.78);
+}
+
+.calibration-side {
+  overflow: auto;
+}
+
+.calibration-frames {
+  max-height: 142px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.calibration-frames button {
+  min-width: 76px;
+  border-radius: 999px;
+}
