@@ -1,0 +1,5 @@
+tmp/
+.playwright-cli/
+output/
+node_modules/
+.env
