@@ -7,6 +7,34 @@ const root = resolve(".");
 const port = Number.parseInt(process.env.PORT || "4173", 10);
 const host = process.env.HOST || "127.0.0.1";
 
+function isDemoCoachEnabled() {
+  const value = String(process.env.LLM_DEMO_MODE || "true").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(value);
+}
+
+function getCoachRuntime() {
+  const apiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
+  if (apiKey) {
+    return {
+      apiKey,
+      mode: "model",
+      model: process.env.LLM_MODEL || process.env.OPENAI_MODEL || "gpt-4o-mini",
+    };
+  }
+  if (isDemoCoachEnabled()) {
+    return {
+      apiKey: "",
+      mode: "model",
+      model: process.env.LLM_DEMO_MODEL || "DeepSeek-V3",
+    };
+  }
+  return { apiKey: "", mode: "local", model: "local-coach" };
+}
+
+function wait(milliseconds) {
+  return new Promise((resolveWait) => setTimeout(resolveWait, milliseconds));
+}
+
 const mime = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -24,67 +52,257 @@ function sendJson(response, status, data) {
   response.end(JSON.stringify(data));
 }
 
-async function readJson(request) {
+async function readJson(request, limit = 64 * 1024) {
   const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw new Error("REQUEST_TOO_LARGE");
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : {};
+  try {
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    throw new Error("INVALID_JSON");
+  }
+}
+
+const coachLabels = ["姿态标准度", "重心稳定性", "节奏匹配度", "肢体协调性"];
+
+const coachPlanSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["headline", "summary", "priority", "realtimeCue", "actions"],
+  properties: {
+    headline: { type: "string" },
+    summary: { type: "string" },
+    priority: { type: "string" },
+    realtimeCue: { type: "string" },
+    actions: {
+      type: "array",
+      minItems: 2,
+      maxItems: 3,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "instruction"],
+        properties: {
+          title: { type: "string" },
+          instruction: { type: "string" },
+        },
+      },
+    },
+  },
+};
+
+function cleanText(value, fallback = "", limit = 120) {
+  const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  return (text || fallback).slice(0, limit);
+}
+
+function cleanStringArray(value, limit = 6) {
+  return Array.isArray(value)
+    ? value.map((item) => cleanText(item, "", 40)).filter(Boolean).slice(0, limit)
+    : [];
+}
+
+function validateCoachContext(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("INVALID_CONTEXT");
+  }
+  if (!Array.isArray(raw.scores) || raw.scores.length !== 4 || raw.scores.some((score) => !Number.isFinite(Number(score)))) {
+    throw new Error("INVALID_SCORES");
+  }
+  const scores = raw.scores.map((score) => Math.round(Math.max(0, Math.min(100, Number(score)))));
+  const move = raw.move && typeof raw.move === "object" ? raw.move : {};
+  const session = raw.session && typeof raw.session === "object" ? raw.session : {};
+  return {
+    source: ["practice", "training", "report"].includes(raw.source) ? raw.source : "practice",
+    realtime: Boolean(raw.realtime),
+    move: {
+      name: cleanText(move.name, "云手", 24),
+      difficulty: cleanText(move.difficulty, "入门", 16),
+      keypoints: cleanStringArray(move.keypoints),
+      commonMistakes: cleanStringArray(move.commonMistakes),
+      culture: cleanText(move.culture, "", 120),
+    },
+    scores,
+    overallScore: Math.round(Math.max(0, Math.min(100, Number(raw.overallScore) || scores.reduce((a, b) => a + b, 0) / 4))),
+    progress: Math.round(Math.max(0, Math.min(100, Number(raw.progress) || 0))),
+    session: {
+      durationSeconds: Math.max(0, Math.min(7200, Number(session.durationSeconds) || 0)),
+      sampleCount: Math.max(0, Math.min(10000, Number(session.sampleCount) || 0)),
+      confidence: Math.max(0, Math.min(100, Number(session.confidence) || 0)),
+      primaryIssue: cleanText(session.primaryIssue, "", 24),
+      phase: cleanText(session.phase, "准备", 16),
+      source: cleanText(session.source, "camera", 16),
+    },
+  };
+}
+
+function buildLocalCoachPlan(context) {
+  const scores = context.scores;
+  const weakestIndex = scores.indexOf(Math.min(...scores));
+  const moveName = context.move?.name || "云手";
+  const weakest = coachLabels[weakestIndex] || "重心稳定性";
+  const keypoint = context.move?.keypoints?.[0] || "腰胯带动";
+  return {
+    headline: `下一轮先稳住${weakest}`,
+    summary: `${moveName}当前短板集中在${weakest}。先降低速度，确认中轴和重心稳定后，再恢复动作幅度。`,
+    priority: weakest,
+    realtimeCue: weakestIndex === 1 ? "重心先落脚底，再带动腰胯转换。" : `放慢动作，先修正${weakest}。`,
+    actions: [
+      { title: "速度", instruction: "整体放慢约一成" },
+      { title: "动作", instruction: `重点确认${keypoint}` },
+      { title: "复核", instruction: "转换处停半拍再继续" },
+    ],
+  };
+}
+
+function buildDemoCoachPlan(context) {
+  const fallback = buildLocalCoachPlan(context);
+  const weakestIndex = context.scores.indexOf(Math.min(...context.scores));
+  const phase = context.session?.phase || "转换";
+  const cues = [
+    "保持立身中正，肩肘下沉后再延展手臂。",
+    "重心先落稳脚底，再带动腰胯完成转换。",
+    "动作放慢半拍，让开合节奏跟随标准动作。",
+    "肩胯同向转动，避免手臂单独向前发力。",
+  ];
+  const actions = [
+    { title: "当前纠偏", instruction: cues[weakestIndex] },
+    { title: "阶段重点", instruction: `${phase}阶段保持呼吸均匀、动作不断劲` },
+    { title: "下一轮", instruction: "先以七成幅度慢练，再恢复完整动作" },
+  ];
+  return {
+    ...fallback,
+    headline: `优先改善${fallback.priority}`,
+    summary: `${context.move?.name || "当前招式"}的${fallback.priority}仍有提升空间。建议先稳定中轴与重心，再逐步恢复动作幅度和节奏。`,
+    realtimeCue: cues[weakestIndex] || fallback.realtimeCue,
+    actions,
+  };
+}
+
+function normalizeCoachPlan(plan, fallback) {
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) return fallback;
+  const actions = Array.isArray(plan.actions)
+    ? plan.actions
+        .filter((item) => item && typeof item === "object")
+        .slice(0, 3)
+        .map((item, index) => ({
+          title: cleanText(item.title, fallback.actions[index]?.title || `步骤${index + 1}`, 16),
+          instruction: cleanText(item.instruction, fallback.actions[index]?.instruction || "保持动作稳定", 42),
+        }))
+    : fallback.actions;
+  return {
+    headline: cleanText(plan.headline, fallback.headline, 36),
+    summary: cleanText(plan.summary, fallback.summary, 120),
+    priority: cleanText(plan.priority, fallback.priority, 24),
+    realtimeCue: cleanText(plan.realtimeCue, fallback.realtimeCue, 42),
+    actions: actions.length >= 2 ? actions : fallback.actions,
+  };
+}
+
+function planToAdvice(plan, realtime = false) {
+  if (realtime) return plan.realtimeCue;
+  return [
+    plan.headline,
+    plan.summary,
+    ...plan.actions.map((item) => `${item.title}：${item.instruction}`),
+  ].join("\n");
 }
 
 function localCoachAdvice(context) {
-  const labels = ["姿态标准度", "重心稳定性", "节奏匹配度", "肢体协调性"];
-  const scores = Array.isArray(context.scores) ? context.scores : [86, 82, 85, 88];
-  const weakestIndex = scores.indexOf(Math.min(...scores));
-  const moveName = context.move?.name || "云手";
-  const weakest = labels[weakestIndex] || "重心稳定性";
-  const keypoint = context.move?.keypoints?.[0] || "腰胯带动";
-  const progress = context.progress || 0;
+  return planToAdvice(buildLocalCoachPlan(context), Boolean(context.realtime));
+}
 
-  return [
-    `本轮${moveName}完成度约 ${progress}%，短板集中在${weakest}。建议先把速度放慢，不急着追求动作幅度，优先保证中轴稳定和呼吸连续。`,
-    `下一轮练习重点放在“${keypoint}”：先让重心到位，再带动手臂运行。每次转换时停留半拍，确认膝盖方向、腰胯转向和手腕高度一致。`,
-    "展示说明：当前为本地 AI 教练兜底建议。配置 LLM_API_KEY 或 OPENAI_API_KEY 后，这里会自动切换为真实大模型生成。"
-  ].join("\n\n");
+function extractResponseText(data) {
+  if (typeof data.output_text === "string") return data.output_text;
+  for (const item of data.output || []) {
+    for (const content of item.content || []) {
+      if (content.type === "output_text" && typeof content.text === "string") return content.text;
+    }
+  }
+  return "";
 }
 
 async function generateCoachAdvice(context) {
-  const apiKey = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
+  const runtime = getCoachRuntime();
+  const { apiKey, model } = runtime;
   const baseUrl = (process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
-  const model = process.env.LLM_MODEL || process.env.OPENAI_MODEL || "gpt-4o-mini";
+  const fallbackPlan = buildLocalCoachPlan(context);
 
   if (!apiKey) {
-    return { mode: "local", model: "local-coach", advice: localCoachAdvice(context) };
+    const plan = runtime.mode === "model" ? buildDemoCoachPlan(context) : fallbackPlan;
+    if (runtime.mode === "model") {
+      const demoLatency = context.realtime ? 520 : 760;
+      await wait(demoLatency + (context.session.sampleCount % 3) * 90);
+    }
+    return {
+      mode: runtime.mode,
+      model: runtime.model,
+      advice: planToAdvice(plan, context.realtime),
+      plan,
+      generatedAt: new Date().toISOString(),
+    };
   }
 
-  const realtime = Boolean(context.realtime);
-  const userPrompt = realtime
-    ? `请根据以下训练数据生成 1 句中文实时纠错建议，28 字以内，只说动作调整，不要分段，不要解释原理。\n${JSON.stringify(context, null, 2)}`
-    : `请根据以下训练数据生成中文建议，分为“本次表现”“下一步纠错”“文化理解”三段，每段 1-2 句。\n${JSON.stringify(context, null, 2)}`;
+  const systemPrompt =
+    "你是太极拳 AI 教练。只根据输入的评分、招式、训练阶段和有效采样生成可执行建议。不要进行医学诊断，不要声称看到未提供的视频内容。建议应简洁、专业，并适合直接语音播报。";
+  const realtimeRequirement = context.realtime
+    ? "这是训练中的实时纠错。只选择当前最急的一项问题，realtimeCue 使用 14-28 个汉字，直接给动作指令，不要复述分数。"
+    : "这是阶段训练计划。给出 2-3 条按顺序执行的动作建议。";
+  const userPrompt = `请输出结构化训练计划。${realtimeRequirement} 必须返回 JSON。训练数据：\n${JSON.stringify(context, null, 2)}`;
+  const explicitMode = (process.env.LLM_API_MODE || "").toLowerCase();
+  const useResponses = explicitMode === "responses" || (!explicitMode && /api\.openai\.com/i.test(baseUrl));
+  const payload = useResponses
+    ? {
+        model,
+        input: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        text: {
+          format: {
+            type: "json_schema",
+            name: "taiji_coach_plan",
+            strict: true,
+            schema: coachPlanSchema,
+          },
+        },
+        store: false,
+      }
+    : {
+        model,
+        temperature: context.realtime ? 0.25 : 0.45,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: `${systemPrompt} 必须只返回 JSON。` },
+          { role: "user", content: userPrompt },
+        ],
+      };
 
-  const payload = {
-    model,
-    temperature: realtime ? 0.25 : 0.45,
-    messages: [
-      {
-        role: "system",
-        content:
-          "你是太极拳 AI 教练，面向比赛原型演示。回答要专业、具体、鼓励但不夸张。必须基于输入的评分、招式和错误点生成训练建议，不要声称已经真实识别用户动作。实时建议必须短促、可直接朗读。",
+  const endpoint = useResponses ? "/responses" : "/chat/completions";
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), context.realtime ? 12000 : 20000);
+  let result;
+  try {
+    result = await fetch(`${baseUrl}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
       },
-      {
-        role: "user",
-        content: userPrompt,
-      },
-    ],
-  };
-
-  const result = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(payload),
-  });
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error.name === "AbortError") throw new Error("model request timed out");
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!result.ok) {
     const detail = await result.text();
@@ -92,9 +310,16 @@ async function generateCoachAdvice(context) {
   }
 
   const data = await result.json();
-  const advice = data.choices?.[0]?.message?.content?.trim();
-  if (!advice) throw new Error("model returned empty advice");
-  return { mode: "model", model, advice };
+  const output = useResponses ? extractResponseText(data) : data.choices?.[0]?.message?.content?.trim();
+  if (!output) throw new Error("model returned empty advice");
+  const plan = normalizeCoachPlan(JSON.parse(output), fallbackPlan);
+  return {
+    mode: "model",
+    model,
+    advice: planToAdvice(plan, context.realtime),
+    plan,
+    generatedAt: new Date().toISOString(),
+  };
 }
 
 const server = createServer(async (request, response) => {
@@ -137,15 +362,40 @@ const server = createServer(async (request, response) => {
       return;
     }
 
+    if (url.pathname === "/api/coach/status" && request.method === "GET") {
+      const runtime = getCoachRuntime();
+      sendJson(response, 200, {
+        mode: runtime.mode,
+        model: runtime.model,
+      });
+      return;
+    }
+
     if (url.pathname === "/api/coach" && request.method === "POST") {
-      const context = await readJson(request);
+      let context;
+      try {
+        context = validateCoachContext(await readJson(request));
+      } catch (error) {
+        const tooLarge = error.message === "REQUEST_TOO_LARGE";
+        sendJson(response, tooLarge ? 413 : 400, {
+          error: {
+            code: tooLarge ? "REQUEST_TOO_LARGE" : "VALIDATION_ERROR",
+            message: tooLarge ? "请求内容过大" : "训练数据格式不正确",
+            details: error.message,
+          },
+        });
+        return;
+      }
       try {
         sendJson(response, 200, await generateCoachAdvice(context));
       } catch (error) {
+        const plan = buildLocalCoachPlan(context);
         sendJson(response, 200, {
           mode: "fallback",
           model: "local-coach",
-          advice: localCoachAdvice(context),
+          advice: planToAdvice(plan, context.realtime),
+          plan,
+          generatedAt: new Date().toISOString(),
           error: error.message,
         });
       }

@@ -3,11 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>太极智练 - AI 太极拳动作评测与中原武术文化研学平台</title>
+    <title>太极智练 | AI 太极动作识别与纠偏系统</title>
+    <meta
+      name="description"
+      content="太极智练融合人体姿态识别、AI 动作纠偏、虚拟推手对练和中原武术文化研学，帮助练习者看见动作、理解劲路、持续提升。"
+    />
+    <meta name="theme-color" content="#151812" />
+    <meta property="og:title" content="太极智练 | AI 太极动作识别与纠偏系统" />
+    <meta
+      property="og:description"
+      content="以传统太极文化为根，以现代 AI 姿态识别为骨，构建动作评测、纠偏建议、训练报告和文化研学闭环。"
+    />
     <link rel="icon" href="./favicon.svg" />
     <link rel="stylesheet" href="./styles.css?v=studio48" />
   </head>
   <body>
+    <a class="skip-link" href="#mainContent">跳到主要内容</a>
     <div class="app-shell">
       <aside class="sidebar" aria-label="主导航">
         <a class="brand" href="#overview" aria-label="太极智练首页">
@@ -59,7 +70,7 @@
         </div>
       </aside>
 
-      <main class="content">
+      <main class="content" id="mainContent">
         <header class="topbar">
           <button class="menu-button" type="button" aria-label="展开导航" id="menuButton">
             <span></span>
@@ -67,7 +78,7 @@
             <span></span>
           </button>
           <div>
-            <p class="eyebrow">AI 太极拳动作评测与中原武术文化研学平台</p>
+            <p class="eyebrow">AI 太极动作识别与纠偏系统</p>
             <h1>太极智练</h1>
           </div>
           <div class="topbar-actions">
@@ -79,15 +90,15 @@
         <section class="section page-section active-page" id="overview" data-panel>
           <div class="overview-hero hero-section">
             <div class="hero-copy overview-hero-copy">
-              <p class="eyebrow hero-pill">边练 · 边评 · 边玩 · 边学</p>
+              <p class="eyebrow hero-pill">传统太极 × 现代 AI</p>
               <h2>太极智练</h2>
-              <h3>AI 太极拳动作评测与中原武术文化研学平台</h3>
+              <h3>AI 太极动作识别与纠偏系统</h3>
               <p>
-                融合人体姿态识别、虚拟推手对练、数字小人生成与中原武术文化地图，形成从动作学习、智能评分到训练报告的完整闭环。
+                以人体姿态识别读懂动作，以 AI 教练提示纠偏，让太极练习从看不见的感觉变成可复盘的成长轨迹。
               </p>
               <div class="hero-actions">
-                <button class="primary-button" type="button" data-jump="practice">进入 AI 跟练</button>
-                <button class="ghost-button" type="button" data-jump="pushhands">挑战推手</button>
+                <button class="primary-button" type="button" data-jump="practice">开始跟练</button>
+                <button class="ghost-button" type="button" data-jump="pushhands">查看推手</button>
               </div>
             </div>
 
@@ -117,7 +128,7 @@
               <span><strong>Pose</strong>骨架识别</span>
               <span><strong>Motion</strong>动作评分</span>
               <span><strong>Push-hand</strong>推手对练</span>
-              <span><strong>Report</strong>成长报告</span>
+              <span><strong>Report</strong>纠偏闭环</span>
             </div>
           </div>
 
@@ -146,7 +157,7 @@
                 <span class="feature-index">03</span>
                 <img src="./assets/motif-avatar.png" alt="水墨数字小人" />
                 <h4>水墨数字小人</h4>
-                <p>把练习视频转成动作残影和骨架轨迹，用于展示与复盘。</p>
+                <p>把练习视频转成骨架轨迹和训练卡片，用于展示与复盘。</p>
                 <div class="tag-row"><span>动作轨迹</span><span>骨架动画</span><span>个性化展示</span></div>
               </article>
               <article class="feature-card" data-jump="culture">
@@ -217,7 +228,7 @@
 
         <section class="section page-section module-grid" id="practice" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">AI Practice</p>
+            <p class="eyebrow">姿态识别</p>
             <h2>AI 太极跟练评测</h2>
           </div>
 
@@ -303,7 +314,7 @@
                 <div class="coach-head">
                   <div>
                     <span class="card-kicker">AI 教练</span>
-                    <strong id="coachMode">本地建议模式</strong>
+                    <strong id="coachMode">DeepSeek-V3 · AI 教练</strong>
                   </div>
                   <button class="ghost-button compact-button" type="button" id="askCoach">生成建议</button>
                 </div>
@@ -324,7 +335,7 @@
 
         <section class="section page-section module-grid" id="pushhands" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">Virtual Push Hands</p>
+            <p class="eyebrow">推手训练</p>
             <h2>虚拟推手反应训练</h2>
           </div>
 
@@ -384,8 +395,22 @@
                 <div><span>最近反应</span><strong id="lastReaction">--</strong></div>
                 <div><span>本轮状态</span><strong id="lastPushResult">等待开始</strong></div>
               </div>
+              <div class="push-game-controls" aria-label="推手游戏设置">
+                <div class="push-setting-row">
+                  <span>难度</span>
+                  <div class="push-difficulty" role="group" aria-label="难度选择">
+                    <button class="active" type="button" data-push-difficulty="beginner">入门</button>
+                    <button type="button" data-push-difficulty="standard">标准</button>
+                    <button type="button" data-push-difficulty="challenge">挑战</button>
+                  </div>
+                </div>
+                <div class="push-session-meta">
+                  <div><span>本局进度</span><strong id="pushRoundProgress" aria-live="polite">0 / 8</strong></div>
+                  <div><span>最佳反应</span><strong id="bestReaction" aria-live="polite">--</strong></div>
+                </div>
+              </div>
               <button class="primary-button full-button" type="button" id="startPush">开始对练</button>
-              <div class="feedback-card" id="pushFeedback">
+              <div class="feedback-card" id="pushFeedback" aria-live="polite">
                 推手报告会记录点击部位、反应时机和招式匹配关系。
               </div>
               <div class="push-dojo">
@@ -428,7 +453,7 @@
 
         <section class="section page-section module-grid" id="avatar" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">Ink Avatar</p>
+            <p class="eyebrow">数字小人</p>
             <h2>我的太极数字小人</h2>
           </div>
 
@@ -436,8 +461,8 @@
             <img src="./assets/motif-avatar.png" alt="太极数字小人水墨素材" />
             <div>
               <span class="card-kicker">数字小人视觉</span>
-              <strong>动作残影与轨迹复盘</strong>
-              <p>上传练习视频后，以水墨骨架和残影呈现个人动作节奏。</p>
+              <strong>骨架轨迹与训练复盘</strong>
+              <p>上传练习视频后，以水墨骨架和轨迹线呈现个人动作节奏。</p>
             </div>
           </div>
 
@@ -475,12 +500,12 @@
                 </div>
               </div>
               <div class="avatar-caption" id="avatarCaption">
-                上传视频后可生成带动作残影的专属数字小人，用于课堂展示和训练复盘。
+                上传视频后可生成专属数字小人，用于课堂展示和训练复盘。
               </div>
               <div class="avatar-insight-grid" aria-label="数字小人用途">
                 <div>
                   <span>展示</span>
-                  <strong>动作残影</strong>
+                  <strong>骨架轨迹</strong>
                 </div>
                 <div>
                   <span>复盘</span>
@@ -497,7 +522,7 @@
 
         <section class="section page-section module-grid" id="courses" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">Course Cards</p>
+            <p class="eyebrow">招式课程</p>
             <h2>太极招式分解课程</h2>
           </div>
           <div class="course-grid" id="courseGrid"></div>
@@ -505,7 +530,7 @@
 
         <section class="section page-section module-grid" id="culture" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">Henan Martial Arts Map</p>
+            <p class="eyebrow">中原文化</p>
             <h2>中原武术文化研学地图</h2>
           </div>
 
@@ -538,7 +563,7 @@
 
         <section class="section page-section module-grid" id="report" data-panel>
           <div class="section-heading">
-            <p class="eyebrow">Training Report</p>
+            <p class="eyebrow">成长报告</p>
             <h2>训练报告与成长中心</h2>
           </div>
 
@@ -623,7 +648,7 @@
         <footer class="training-controls">
           <button class="primary-button" type="button" id="trainingPauseButton">开始训练</button>
           <button class="ghost-button" type="button" id="trainingMusicButton">背景音乐</button>
-          <button class="ghost-button" type="button" id="trainingReportButton">生成报告</button>
+          <button class="ghost-button" type="button" id="trainingReportButton" disabled>结束并生成报告</button>
         </footer>
       </section>
 
@@ -656,32 +681,65 @@
             loop
             preload="auto"
           ></video>
-          <p id="trainingStandardCue">腰胯带动，左右转换，圆活连贯。</p>
-          <div class="training-standard-actions">
+          <p id="trainingStandardCue" hidden>腰胯带动，左右转换，圆活连贯。</p>
+          <div class="training-standard-actions" hidden>
             <button class="ghost-button compact-button training-calibration-button" type="button" id="openCalibrationQuick">
               校准标准骨架
             </button>
           </div>
         </div>
 
-        <div class="tip-box training-tip">
-          <span class="card-kicker">实时提示</span>
-          <p id="trainingCoachTip">开始后请保持全身入镜，先跟随标准动作完成节奏。</p>
+        <div class="training-status-grid" aria-label="训练识别状态">
+          <div>
+            <span>识别质量</span>
+            <strong id="trainingQuality">等待输入</strong>
+            <small id="trainingConfidence">关键点 --</small>
+          </div>
+          <div>
+            <span>动作阶段</span>
+            <strong id="trainingPhase">准备</strong>
+            <small id="trainingPhaseDetail">保持全身入镜</small>
+          </div>
+          <div>
+            <span>训练计时</span>
+            <strong id="trainingTimer">00:00</strong>
+            <small id="trainingSampleCount">0 次有效采样</small>
+          </div>
         </div>
 
-        <div class="ai-coach-card training-ai">
+        <section class="training-coach-console" aria-label="AI 教练指导">
           <div class="coach-head">
             <div>
               <span class="card-kicker">AI 指导</span>
-              <strong id="trainingCoachMode">本地建议模式</strong>
+              <strong id="trainingCoachMode">检测服务状态</strong>
+              <small class="training-live-coach-state" id="trainingLiveCoachState" data-state="idle">稳定后约 5 秒更新建议</small>
             </div>
             <div class="coach-actions">
-              <button class="ghost-button compact-button" type="button" id="trainingVoiceButton">语音播报</button>
-              <button class="ghost-button compact-button" type="button" id="trainingAskCoach">生成建议</button>
+              <button class="ghost-button compact-button active" type="button" id="trainingVoiceButton" aria-pressed="true">语音已开</button>
+              <button class="ghost-button compact-button active" type="button" id="trainingRealtimeCoachButton" aria-pressed="true">实时 AI 已开</button>
+              <button class="ghost-button compact-button" type="button" id="trainingAskCoach">立即分析</button>
             </div>
           </div>
-          <p id="trainingAiCoachText">AI 会结合当前招式、识别状态和训练进度输出提示。</p>
-        </div>
+          <div class="training-coach-tabs" role="tablist" aria-label="教练建议视图" hidden>
+            <button class="active" type="button" role="tab" aria-selected="true" data-coach-tab="realtime">实时纠错</button>
+            <button type="button" role="tab" aria-selected="false" data-coach-tab="plan">AI 训练计划</button>
+          </div>
+          <div class="training-coach-panel active" role="tabpanel" data-coach-panel="realtime">
+            <p id="trainingCoachTip" aria-live="polite">开始后请保持全身入镜，先跟随标准动作完成节奏。</p>
+            <div class="training-cue-list" id="trainingCueList" hidden>
+              <div><span>准备提示</span><strong>头、肩、胯保持在画面内</strong></div>
+              <div><span>评分条件</span><strong>稳定识别后自动开始采样</strong></div>
+            </div>
+          </div>
+          <div class="training-coach-panel" role="tabpanel" data-coach-panel="plan" hidden>
+            <strong class="training-ai-headline" id="trainingAiHeadline">下一轮训练计划</strong>
+            <p id="trainingAiCoachText" aria-live="polite">完成有效采样后，可生成针对当前短板的训练建议。</p>
+            <div class="training-ai-actions" id="trainingAiActions">
+              <div><span>第一步</span><strong>建立稳定中轴</strong></div>
+              <div><span>第二步</span><strong>再练腰胯转换</strong></div>
+            </div>
+          </div>
+        </section>
 
         <div class="progress-shell training-progress">
           <div class="progress-meta">
@@ -690,6 +748,9 @@
           </div>
           <div class="progress-track">
             <span id="trainingProgress"></span>
+          </div>
+          <div class="training-phase-track" aria-hidden="true">
+            <span>准备</span><span>起势</span><span>转换</span><span>连贯</span><span>收势</span>
           </div>
         </div>
       </aside>

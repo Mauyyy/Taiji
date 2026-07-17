@@ -320,6 +320,36 @@ const attacks = [
   },
 ];
 
+const pushDifficulties = {
+  beginner: {
+    label: "入门",
+    duration: 4600,
+    minDuration: 3000,
+    roundStep: 90,
+    comboStep: 35,
+    reveal: "always",
+    scoreScale: 1,
+  },
+  standard: {
+    label: "标准",
+    duration: 3900,
+    minDuration: 2400,
+    roundStep: 120,
+    comboStep: 50,
+    reveal: "late",
+    scoreScale: 1.15,
+  },
+  challenge: {
+    label: "挑战",
+    duration: 3200,
+    minDuration: 1900,
+    roundStep: 145,
+    comboStep: 65,
+    reveal: "never",
+    scoreScale: 1.35,
+  },
+};
+
 const moveDetails = {
   qishi: {
     goal: "建立中正身形和呼吸节奏，为后续动作定下速度。",
@@ -394,12 +424,20 @@ const state = {
     total: 0,
     success: 0,
     round: 1,
+    maxRounds: 8,
+    mode: "beginner",
+    sessionActive: false,
+    finished: false,
     current: null,
     active: false,
     startedAt: 0,
     duration: 3800,
     logs: [],
     lastReaction: 0,
+    bestReaction: null,
+    reactionTotal: 0,
+    reactionSamples: 0,
+    nextTimer: null,
   },
   avatarActive: false,
   pose: {
@@ -449,20 +487,40 @@ const state = {
     bpm: 56,
   },
   coach: {
-    voiceEnabled: false,
+    voiceEnabled: true,
+    liveEnabled: true,
+    available: true,
+    model: "DeepSeek-V3",
     lastTip: "",
     lastTipAt: 0,
     lastSpokenText: "",
     lastSpokenAt: 0,
     modelInFlight: false,
+    modelAbortController: null,
+    modelRequestId: 0,
     lastModelAt: 0,
+    lastModelReceivedAt: 0,
     lastModelSignature: "",
+    lastModelCue: "",
+    modelFailureCount: 0,
+    analysisIntervalMs: 5000,
+    minModelSamples: 4,
   },
   training: {
     active: false,
     started: false,
     source: "camera",
     objectUrl: null,
+    elapsedMs: 0,
+    lastFrameAt: 0,
+    lastUiAt: 0,
+    sampleCount: 0,
+    confidence: 0,
+    scoreSamples: [],
+    issueCounts: [0, 0, 0, 0],
+    phase: "准备",
+    coachTab: "realtime",
+    summary: null,
   },
 };
 
@@ -531,6 +589,10 @@ function showPage(id, updateUrl = true) {
   $(".sidebar").classList.remove("open");
   const title = $(".topbar h1");
   if (title) title.textContent = pageNames[pageId];
+  const activePanel = document.getElementById(pageId);
+  requestAnimationFrame(() => {
+    activePanel?.querySelectorAll(".reveal-item").forEach((item) => item.classList.add("is-visible"));
+  });
   if (updateUrl) history.pushState({ page: pageId }, "", `#${pageId}`);
   window.scrollTo({ top: 0, behavior: "auto" });
   if (pageId === "report") {
@@ -602,30 +664,70 @@ function speakCoachTip(text, force = false) {
   window.speechSynthesis.speak(utterance);
 }
 
+function setLiveCoachStatus(text, status = "idle") {
+  const node = $("#trainingLiveCoachState");
+  if (!node) return;
+  node.textContent = text;
+  node.dataset.state = status;
+}
+
+function syncCoachControls() {
+  const voiceButton = $("#trainingVoiceButton");
+  if (voiceButton) {
+    voiceButton.textContent = state.coach.voiceEnabled ? "语音已开" : "语音已关";
+    voiceButton.classList.toggle("active", state.coach.voiceEnabled);
+    voiceButton.setAttribute("aria-pressed", String(state.coach.voiceEnabled));
+  }
+  const liveButton = $("#trainingRealtimeCoachButton");
+  if (liveButton) {
+    liveButton.textContent = state.coach.liveEnabled ? "实时 AI 已开" : "实时 AI 已关";
+    liveButton.classList.toggle("active", state.coach.liveEnabled);
+    liveButton.setAttribute("aria-pressed", String(state.coach.liveEnabled));
+  }
+}
+
+function cancelLiveCoachRequest(statusText = "实时分析已暂停") {
+  if (state.coach.modelAbortController) state.coach.modelAbortController.abort();
+  state.coach.modelAbortController = null;
+  state.coach.modelInFlight = false;
+  state.coach.modelRequestId += 1;
+  if (state.training.active) setLiveCoachStatus(statusText, "idle");
+}
+
 function updateRealtimeCoachTip(source = "training", prefix = "") {
   const now = performance.now();
   if (now - state.coach.lastTipAt < 760) return state.coach.lastTip;
   const tip = buildRealtimeCoachTip(prefix);
-  state.coach.lastTip = tip;
+  const hasFreshModelCue = Boolean(
+    state.coach.available &&
+      state.coach.liveEnabled &&
+      state.coach.lastModelCue &&
+      now - state.coach.lastModelReceivedAt < state.coach.analysisIntervalMs * 1.25
+  );
+  const displayedTip = hasFreshModelCue ? state.coach.lastModelCue : tip;
+  state.coach.lastTip = displayedTip;
   state.coach.lastTipAt = now;
 
   if (source === "training") {
-    $("#trainingCoachTip").textContent = tip;
-    $("#trainingCoachMode").textContent = state.coach.modelInFlight ? "规则实时 + 模型增强中" : "规则实时建议";
-    if (!state.coach.modelInFlight) $("#trainingAiCoachText").textContent = tip;
+    $("#trainingCoachTip").textContent = displayedTip;
+    $("#trainingCoachMode").textContent = state.coach.modelInFlight
+      ? `${state.coach.model} · 正在分析`
+      : state.coach.available && state.coach.liveEnabled
+        ? `${state.coach.model} · 实时指导`
+        : "本地规则实时建议";
+    if (!state.coach.modelInFlight && !hasFreshModelCue) $("#trainingAiCoachText").textContent = tip;
     queueCoachEnhancement("training");
   } else {
     $("#coachTip").textContent = tip;
   }
 
-  speakCoachTip(tip);
-  return tip;
+  if (!state.coach.available || !state.coach.liveEnabled) speakCoachTip(tip);
+  return displayedTip;
 }
 
 function toggleCoachVoice() {
   state.coach.voiceEnabled = !state.coach.voiceEnabled;
-  const button = $("#trainingVoiceButton");
-  if (button) button.textContent = state.coach.voiceEnabled ? "关闭语音" : "语音播报";
+  syncCoachControls();
   if (state.coach.voiceEnabled) {
     speakCoachTip(state.coach.lastTip || buildRealtimeCoachTip(), true);
     toast("实时短句语音已开启");
@@ -633,6 +735,277 @@ function toggleCoachVoice() {
     if ("speechSynthesis" in window) window.speechSynthesis.cancel();
     toast("语音播报已关闭");
   }
+}
+
+function toggleRealtimeCoach() {
+  state.coach.liveEnabled = !state.coach.liveEnabled;
+  syncCoachControls();
+  if (state.coach.liveEnabled) {
+    state.coach.lastModelAt = 0;
+    state.coach.lastModelSignature = "";
+    setLiveCoachStatus(
+      state.coach.available ? "等待稳定动作，随后自动分析" : "未连接模型，暂用本地实时纠错",
+      state.coach.available ? "ready" : "fallback"
+    );
+    toast("大模型实时指导已开启");
+  } else {
+    cancelLiveCoachRequest("大模型实时指导已关闭");
+    toast("大模型实时指导已关闭");
+  }
+}
+
+const trainingPhaseDefinitions = [
+  { max: 8, label: "准备", detail: "确认全身入镜" },
+  { max: 30, label: "起势", detail: "建立中轴与呼吸" },
+  { max: 68, label: "转换", detail: "腰胯带动双手" },
+  { max: 92, label: "连贯", detail: "稳定重心与节奏" },
+  { max: 101, label: "收势", detail: "动作放松归中" },
+];
+
+function getTrainingPhase(progress = state.progress) {
+  return trainingPhaseDefinitions.find((item) => progress <= item.max) || trainingPhaseDefinitions.at(-1);
+}
+
+function formatTrainingTime(milliseconds) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function resetTrainingSessionData() {
+  cancelLiveCoachRequest("等待训练开始");
+  Object.assign(state.training, {
+    started: false,
+    elapsedMs: 0,
+    lastFrameAt: 0,
+    lastUiAt: 0,
+    sampleCount: 0,
+    confidence: 0,
+    scoreSamples: [],
+    issueCounts: [0, 0, 0, 0],
+    phase: "准备",
+    coachTab: "realtime",
+    summary: null,
+  });
+  Object.assign(state.coach, {
+    lastTip: "",
+    lastTipAt: 0,
+    lastSpokenText: "",
+    lastSpokenAt: 0,
+    lastModelAt: 0,
+    lastModelReceivedAt: 0,
+    lastModelSignature: "",
+    lastModelCue: "",
+    modelFailureCount: 0,
+  });
+  setTrainingCoachTab("realtime");
+  syncCoachControls();
+  updateTrainingSessionUI(true);
+}
+
+function buildTrainingCueItems() {
+  if (!state.training.sampleCount) {
+    return [
+      { label: "准备提示", text: "头、肩、胯保持在画面内" },
+      { label: "评分条件", text: "稳定识别后自动开始采样" },
+    ];
+  }
+  return state.training.issueCounts
+    .map((count, index) => ({ count, index }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 2)
+    .map(({ count, index }) => ({
+      label: `${scoreLabels[index]} · ${count}次`,
+      text: compactCoachText(scoreFixTips[index], 22),
+    }));
+}
+
+function updateTrainingSessionUI(force = false) {
+  if (!$("#trainingQuality")) return;
+  const phase = state.training.started ? getTrainingPhase() : trainingPhaseDefinitions[0];
+  state.training.phase = phase.label;
+  const hasPose = Boolean(state.pose.lastLandmarks);
+  const quality = !state.pose.live
+    ? "等待输入"
+    : !hasPose
+      ? "寻找人体"
+      : state.training.confidence >= 88
+        ? "稳定"
+        : state.training.confidence >= 72
+          ? "可评分"
+          : "需调整";
+  $("#trainingQuality").textContent = quality;
+  $("#trainingConfidence").textContent = hasPose ? `关键点 ${state.training.confidence}%` : "关键点 --";
+  $("#trainingPhase").textContent = phase.label;
+  $("#trainingPhaseDetail").textContent = phase.detail;
+  $("#trainingTimer").textContent = formatTrainingTime(state.training.elapsedMs);
+  $("#trainingSampleCount").textContent = `${state.training.sampleCount} 次有效采样`;
+  const cueList = $("#trainingCueList");
+  if (cueList && (force || state.training.sampleCount % 3 === 0)) {
+    cueList.replaceChildren(
+      ...buildTrainingCueItems().map((item) => {
+        const row = document.createElement("div");
+        const label = document.createElement("span");
+        const text = document.createElement("strong");
+        label.textContent = item.label;
+        text.textContent = item.text;
+        row.append(label, text);
+        return row;
+      })
+    );
+  }
+  const reportButton = $("#trainingReportButton");
+  if (reportButton) reportButton.disabled = !state.training.started;
+}
+
+function updateTrainingSessionClock(now = performance.now()) {
+  if (!state.training.active) return;
+  if (state.runningPractice) {
+    if (state.training.lastFrameAt) {
+      state.training.elapsedMs += Math.min(1000, Math.max(0, now - state.training.lastFrameAt));
+    }
+    state.training.lastFrameAt = now;
+  } else {
+    state.training.lastFrameAt = 0;
+  }
+  if (now - state.training.lastUiAt >= 480) {
+    state.training.lastUiAt = now;
+    updateTrainingSessionUI();
+  }
+}
+
+function recordTrainingSample(features, scores) {
+  if (!state.runningPractice || !features || !Array.isArray(scores)) return;
+  state.training.confidence = Math.round(Math.max(0, Math.min(1, features.visibility || 0)) * 100);
+  state.training.sampleCount += 1;
+  state.training.scoreSamples.push(scores.slice(0, 4));
+  if (state.training.scoreSamples.length > 180) state.training.scoreSamples.shift();
+  const weakestIndex = scores.indexOf(Math.min(...scores));
+  state.training.issueCounts[weakestIndex] += 1;
+  updateTrainingSessionUI();
+}
+
+function buildTrainingSessionSummary() {
+  const samples = state.training.scoreSamples;
+  const averageScores = samples.length
+    ? scoreLabels.map((_, index) =>
+        Math.round(samples.reduce((sum, sample) => sum + (sample[index] || 0), 0) / samples.length)
+      )
+    : state.scores.slice();
+  const issueIndex = state.training.issueCounts.indexOf(Math.max(...state.training.issueCounts));
+  return {
+    durationSeconds: Math.round(state.training.elapsedMs / 1000),
+    sampleCount: state.training.sampleCount,
+    confidence: state.training.confidence,
+    averageScores,
+    overallScore: Math.round(averageScores.reduce((sum, score) => sum + score, 0) / averageScores.length),
+    primaryIssue: scoreLabels[issueIndex] || scoreLabels[0],
+    phase: state.training.phase,
+    source: state.training.source,
+  };
+}
+
+function setTrainingCoachTab(tab) {
+  const selected = tab === "plan" ? "plan" : "realtime";
+  state.training.coachTab = selected;
+  $$('[data-coach-tab]').forEach((button) => {
+    const active = button.dataset.coachTab === selected;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+  $$('[data-coach-panel]').forEach((panel) => {
+    const active = panel.dataset.coachPanel === selected;
+    panel.classList.toggle("active", active);
+    panel.hidden = !active;
+  });
+}
+
+function buildLocalCoachPlan(context) {
+  const weakestIndex = context.scores.indexOf(Math.min(...context.scores));
+  const weakest = scoreLabels[weakestIndex] || "重心稳定性";
+  const keypoint = context.move.keypoints[0] || "腰胯带动";
+  return {
+    headline: `下一轮先稳住${weakest}`,
+    summary: `${context.move.name}当前优先修正${weakest}，先降低速度，再恢复动作幅度。`,
+    priority: weakest,
+    realtimeCue: compactCoachText(scoreFixTips[weakestIndex], 28),
+    actions: [
+      { title: "速度", instruction: "整体放慢约一成" },
+      { title: "动作", instruction: `重点确认${keypoint}` },
+      { title: "检查", instruction: "转换处停半拍再继续" },
+    ],
+  };
+}
+
+function normalizeCoachPlan(plan, context) {
+  const fallback = buildLocalCoachPlan(context);
+  if (!plan || typeof plan !== "object") return fallback;
+  const safeText = (value, fallbackText, limit) => {
+    const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    return (text || fallbackText).slice(0, limit);
+  };
+  const actions = Array.isArray(plan.actions)
+    ? plan.actions
+        .filter((item) => item && typeof item === "object")
+        .slice(0, 3)
+        .map((item, index) => ({
+          title: safeText(item.title, fallback.actions[index]?.title || `步骤${index + 1}`, 12),
+          instruction: safeText(item.instruction, fallback.actions[index]?.instruction || "保持动作稳定", 32),
+        }))
+    : fallback.actions;
+  return {
+    headline: safeText(plan.headline, fallback.headline, 32),
+    summary: safeText(plan.summary, fallback.summary, 96),
+    priority: safeText(plan.priority, fallback.priority, 18),
+    realtimeCue: safeText(plan.realtimeCue, fallback.realtimeCue, 36),
+    actions: actions.length ? actions : fallback.actions,
+  };
+}
+
+function renderTrainingCoachPlan(plan, context = buildCoachContext("training")) {
+  const safePlan = normalizeCoachPlan(plan, context);
+  $("#trainingAiHeadline").textContent = safePlan.headline;
+  $("#trainingAiCoachText").textContent = safePlan.summary;
+  const actionList = $("#trainingAiActions");
+  actionList.replaceChildren(
+    ...safePlan.actions.map((item) => {
+      const row = document.createElement("div");
+      const label = document.createElement("span");
+      const text = document.createElement("strong");
+      label.textContent = item.title;
+      text.textContent = item.instruction;
+      row.append(label, text);
+      return row;
+    })
+  );
+  return safePlan;
+}
+
+async function refreshCoachAvailability() {
+  try {
+    const response = await fetch("/api/coach/status", { cache: "no-store" });
+    if (!response.ok) throw new Error(`接口状态 ${response.status}`);
+    const data = await response.json();
+    state.coach.available = data.mode === "model";
+    state.coach.model = data.model || "local-coach";
+  } catch (error) {
+    state.coach.available = false;
+    state.coach.model = "local-coach";
+  }
+  const label = state.coach.available ? `${state.coach.model} · 实时教练` : "本地规则教练";
+  if ($("#trainingCoachMode") && !state.coach.modelInFlight) $("#trainingCoachMode").textContent = label;
+  if ($("#coachMode")) $("#coachMode").textContent = label;
+  if (state.training.active) {
+    setLiveCoachStatus(
+      state.coach.available
+        ? state.coach.liveEnabled
+          ? "已连接模型，稳定后约 5 秒更新"
+          : "模型已连接，实时指导未开启"
+        : "未连接模型，暂用本地实时纠错",
+      state.coach.available ? "ready" : "fallback"
+    );
+  }
+  syncCoachControls();
 }
 
 function setRingScore(selector, value) {
@@ -869,11 +1242,253 @@ function drawSkeleton(ctx, points, options = {}) {
   });
 
   Object.values(points).forEach(([x, y], index) => {
+    const isHead = index === 0;
     ctx.beginPath();
-    ctx.fillStyle = index === 0 ? "#ffffff" : dot;
-    ctx.arc(x, y, index === 0 ? 16 : 7, 0, Math.PI * 2);
+    ctx.fillStyle = isHead ? options.head || "#ffffff" : dot;
+    ctx.arc(x, y, isHead ? options.headRadius || 16 : options.dotRadius || 7, 0, Math.PI * 2);
+    ctx.fill();
+    if (isHead && options.headStroke) {
+      ctx.lineWidth = options.headStrokeWidth || 2;
+      ctx.strokeStyle = options.headStroke;
+      ctx.stroke();
+    }
+  });
+  ctx.restore();
+}
+
+function pushMidpoint(a, b) {
+  return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+}
+
+function scalePushPoints(points, width, height) {
+  const compactStage = width <= 520;
+  const scale = compactStage ? 0.9 : Math.min(1.28, Math.max(1, height / 820));
+  const offsetY = compactStage ? Math.min(68, height * 0.11) : 0;
+  if (scale === 1 && offsetY === 0) return points;
+  const pivotX = width * 0.5;
+  const pivotY = height * 0.55;
+  return Object.fromEntries(
+    Object.entries(points).map(([key, [x, y]]) => [
+      key,
+      [pivotX + (x - pivotX) * scale, pivotY + (y - pivotY) * scale + offsetY],
+    ])
+  );
+}
+
+function drawPushBodyVolume(ctx, points, width, height, t) {
+  const bodySegments = [
+    ["neck", "lShoulder"],
+    ["neck", "rShoulder"],
+    ["lShoulder", "lElbow"],
+    ["lElbow", "lWrist"],
+    ["rShoulder", "rElbow"],
+    ["rElbow", "rWrist"],
+    ["lHip", "lKnee"],
+    ["lKnee", "lAnkle"],
+    ["rHip", "rKnee"],
+    ["rKnee", "rAnkle"],
+  ];
+  const floorY = Math.min(height - 46, Math.max(points.lAnkle[1], points.rAnkle[1]) + 38);
+  const bodyGradient = ctx.createLinearGradient(0, points.head[1], 0, floorY);
+  bodyGradient.addColorStop(0, "rgba(49, 78, 61, 0.92)");
+  bodyGradient.addColorStop(0.58, "rgba(20, 43, 31, 0.94)");
+  bodyGradient.addColorStop(1, "rgba(8, 24, 17, 0.96)");
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const stageShadow = ctx.createRadialGradient(width * 0.5, floorY, 8, width * 0.5, floorY, width * 0.27);
+  stageShadow.addColorStop(0, "rgba(215, 183, 103, 0.2)");
+  stageShadow.addColorStop(0.42, "rgba(215, 183, 103, 0.08)");
+  stageShadow.addColorStop(1, "rgba(215, 183, 103, 0)");
+  ctx.fillStyle = stageShadow;
+  ctx.beginPath();
+  ctx.ellipse(width * 0.5, floorY, width * 0.25, 28, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  [points.lAnkle, points.rAnkle].forEach(([x, y], index) => {
+    const pulse = 0.82 + Math.sin(t * 1.6 + index * Math.PI) * 0.12;
+    const pressure = ctx.createRadialGradient(x, y + 7, 2, x, y + 7, 42);
+    pressure.addColorStop(0, `rgba(240, 199, 102, ${0.32 * pulse})`);
+    pressure.addColorStop(0.38, `rgba(215, 183, 103, ${0.13 * pulse})`);
+    pressure.addColorStop(1, "rgba(215, 183, 103, 0)");
+    ctx.fillStyle = pressure;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 9, 42, 14, 0, 0, Math.PI * 2);
     ctx.fill();
   });
+
+  bodySegments.forEach(([a, b]) => {
+    ctx.beginPath();
+    ctx.moveTo(points[a][0], points[a][1]);
+    ctx.lineTo(points[b][0], points[b][1]);
+    ctx.strokeStyle = "rgba(215, 183, 103, 0.22)";
+    ctx.lineWidth = 24;
+    ctx.stroke();
+    ctx.strokeStyle = bodyGradient;
+    ctx.lineWidth = 16;
+    ctx.stroke();
+  });
+
+  const torsoGradient = ctx.createLinearGradient(points.chest[0], points.neck[1], points.waist[0], points.waist[1] + 36);
+  torsoGradient.addColorStop(0, "rgba(54, 84, 65, 0.94)");
+  torsoGradient.addColorStop(1, "rgba(10, 29, 20, 0.96)");
+  ctx.beginPath();
+  ctx.moveTo(points.lShoulder[0], points.lShoulder[1]);
+  ctx.quadraticCurveTo(points.chest[0] - 62, points.chest[1], points.lHip[0], points.lHip[1]);
+  ctx.quadraticCurveTo(points.waist[0], points.waist[1] + 22, points.rHip[0], points.rHip[1]);
+  ctx.quadraticCurveTo(points.chest[0] + 62, points.chest[1], points.rShoulder[0], points.rShoulder[1]);
+  ctx.quadraticCurveTo(points.neck[0], points.neck[1] + 18, points.lShoulder[0], points.lShoulder[1]);
+  ctx.closePath();
+  ctx.fillStyle = torsoGradient;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(215, 183, 103, 0.48)";
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(255, 250, 232, 0.14)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(points.chest[0] - 44, points.chest[1] + 2);
+  ctx.quadraticCurveTo(points.chest[0], points.chest[1] + 18, points.chest[0] + 44, points.chest[1] + 2);
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(215, 183, 103, 0.12)";
+  ctx.strokeStyle = "rgba(215, 183, 103, 0.46)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(points.waist[0], points.waist[1], 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function getPushTargetPoint(points, target) {
+  const targets = {
+    "肩肘": pushMidpoint(points.rShoulder, points.rElbow),
+    "手腕": points.rWrist,
+    "胸前": points.chest,
+    "腰胯": points.waist,
+    "脚步": pushMidpoint(points.lAnkle, points.rAnkle),
+  };
+  return targets[target] || points.chest;
+}
+
+function positionPushHotspots(points, width, height) {
+  const placements = {
+    "肩肘": { point: pushMidpoint(points.rShoulder, points.rElbow), dx: 28, dy: -34 },
+    "手腕": { point: points.rWrist, dx: 22, dy: -16 },
+    "胸前": { point: points.chest, dx: -106, dy: -18 },
+    "腰胯": { point: points.waist, dx: -108, dy: 16 },
+    "脚步": { point: points.lAnkle, dx: -32, dy: 30 },
+  };
+  $$(".push-avatar .hotspot").forEach((button) => {
+    const placement = placements[button.dataset.hotspot];
+    if (!placement) return;
+    const x = Math.max(12, Math.min(width - 90, placement.point[0] + placement.dx));
+    const y = Math.max(12, Math.min(height - 54, placement.point[1] + placement.dy));
+    button.style.left = `${Math.round(x)}px`;
+    button.style.top = `${Math.round(y)}px`;
+  });
+}
+
+function drawPushTelemetry(ctx, points, width, height, t) {
+  const center = points.waist;
+  const floorY = Math.min(height - 46, Math.max(points.lAnkle[1], points.rAnkle[1]) + 38);
+  ctx.save();
+  ctx.lineCap = "round";
+
+  const flowGradient = ctx.createLinearGradient(points.lWrist[0], points.lWrist[1], points.rWrist[0], points.rWrist[1]);
+  flowGradient.addColorStop(0, "rgba(215, 183, 103, 0.08)");
+  flowGradient.addColorStop(0.5, "rgba(244, 207, 119, 0.72)");
+  flowGradient.addColorStop(1, "rgba(215, 183, 103, 0.12)");
+  ctx.strokeStyle = flowGradient;
+  ctx.lineWidth = 2.4;
+  ctx.setLineDash([13, 14]);
+  ctx.lineDashOffset = -t * 18;
+  ctx.shadowColor = "rgba(215, 183, 103, 0.32)";
+  ctx.shadowBlur = 12;
+  ctx.beginPath();
+  ctx.moveTo(points.lWrist[0], points.lWrist[1]);
+  ctx.bezierCurveTo(
+    points.chest[0] - 98,
+    points.chest[1] - 72,
+    points.chest[0] - 82,
+    points.waist[1] + 24,
+    center[0],
+    center[1]
+  );
+  ctx.bezierCurveTo(
+    points.waist[0] + 86,
+    points.waist[1] + 58,
+    points.rWrist[0] - 88,
+    points.rWrist[1] + 56,
+    points.rWrist[0],
+    points.rWrist[1]
+  );
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+  ctx.setLineDash([4, 8]);
+  ctx.strokeStyle = "rgba(215, 183, 103, 0.34)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(center[0], center[1]);
+  ctx.lineTo(center[0], floorY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const balancePulse = 20 + Math.sin(t * 1.4) * 3;
+  ctx.strokeStyle = "rgba(240, 199, 102, 0.72)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(center[0], center[1], balancePulse, -0.4, Math.PI * 1.62);
+  ctx.stroke();
+  ctx.fillStyle = "#f0c766";
+  ctx.beginPath();
+  ctx.arc(center[0], center[1], 4.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(215, 183, 103, 0.42)";
+  ctx.beginPath();
+  ctx.arc(points.head[0], points.head[1], 28, -0.55 + Math.sin(t) * 0.08, Math.PI * 1.35);
+  ctx.stroke();
+
+  const elapsed = state.push.active ? performance.now() - state.push.startedAt : 0;
+  const betweenRounds = Boolean(state.push.current && state.push.sessionActive && !state.push.active);
+  const showTarget = Boolean(
+    state.push.current && ((state.push.active && shouldRevealPushTarget(elapsed)) || betweenRounds)
+  );
+  if (showTarget) {
+    const target = getPushTargetPoint(points, state.push.current.target);
+    const stage = $(".push-stage");
+    const tone = stage?.classList.contains("push-success")
+      ? "112, 190, 145"
+      : stage?.classList.contains("push-miss")
+        ? "211, 103, 83"
+        : "240, 199, 102";
+    const pulse = 18 + (Math.sin(t * 3.4) + 1) * 5;
+    ctx.strokeStyle = `rgba(${tone}, 0.9)`;
+    ctx.lineWidth = 2;
+    ctx.shadowColor = `rgba(${tone}, 0.48)`;
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.arc(target[0], target[1], pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 0.42;
+    ctx.beginPath();
+    ctx.arc(target[0], target[1], pulse + 10, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    ctx.beginPath();
+    ctx.moveTo(points.chest[0], points.chest[1]);
+    ctx.quadraticCurveTo((points.chest[0] + target[0]) / 2, target[1] - 30, target[0], target[1]);
+    ctx.strokeStyle = `rgba(${tone}, 0.56)`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
@@ -1350,6 +1965,93 @@ function drawInkArc(ctx, width, height, t) {
   ctx.restore();
 }
 
+function drawCaptureStage(ctx, width, height, t, options = {}) {
+  const centerX = options.centerX || width * 0.5;
+  const centerY = options.centerY || height * 0.48;
+  const horizon = options.horizon || height * 0.66;
+  const floorBottom = height * 0.98;
+  const intensity = options.intensity || 1;
+
+  ctx.save();
+  const base = ctx.createLinearGradient(0, 0, width, height);
+  base.addColorStop(0, "#07100d");
+  base.addColorStop(0.48, "#101711");
+  base.addColorStop(1, "#241d10");
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, width, height);
+
+  const centerGlow = ctx.createRadialGradient(centerX, centerY, 8, centerX, centerY, width * 0.46);
+  centerGlow.addColorStop(0, `rgba(221, 178, 79, ${0.32 * intensity})`);
+  centerGlow.addColorStop(0.34, `rgba(52, 82, 65, ${0.28 * intensity})`);
+  centerGlow.addColorStop(1, "rgba(7, 16, 13, 0)");
+  ctx.fillStyle = centerGlow;
+  ctx.fillRect(0, 0, width, height);
+
+  const inkGlow = ctx.createRadialGradient(width * 0.28, height * 0.26, 20, width * 0.28, height * 0.26, width * 0.36);
+  inkGlow.addColorStop(0, `rgba(255, 250, 232, ${0.1 * intensity})`);
+  inkGlow.addColorStop(1, "rgba(255, 250, 232, 0)");
+  ctx.fillStyle = inkGlow;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.lineCap = "round";
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 10; i += 1) {
+    const p = i / 10;
+    const y = horizon + Math.pow(p, 1.75) * (floorBottom - horizon);
+    const spread = width * (0.08 + p * 0.2);
+    ctx.beginPath();
+    ctx.moveTo(width * 0.18 - spread, y);
+    ctx.lineTo(width * 0.82 + spread, y);
+    ctx.strokeStyle = `rgba(215, 183, 103, ${(0.045 + p * 0.075) * intensity})`;
+    ctx.stroke();
+  }
+
+  for (let i = -10; i <= 10; i += 1) {
+    const bottomX = centerX + i * width * 0.07;
+    ctx.beginPath();
+    ctx.moveTo(centerX, horizon);
+    ctx.lineTo(bottomX, floorBottom);
+    ctx.strokeStyle = `rgba(215, 183, 103, ${(i === 0 ? 0.2 : 0.075) * intensity})`;
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = `rgba(215, 183, 103, ${0.18 * intensity})`;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.ellipse(centerX, centerY, width * 0.2, height * 0.24, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = `rgba(255, 250, 232, ${0.09 * intensity})`;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, Math.min(width, height) * 0.28, -0.25 + Math.sin(t * 0.45) * 0.08, Math.PI * 1.44);
+  ctx.stroke();
+
+  ctx.strokeStyle = `rgba(215, 183, 103, ${0.24 * intensity})`;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(centerX, height * 0.18);
+  ctx.lineTo(centerX, height * 0.82);
+  ctx.stroke();
+
+  for (let i = 0; i < 32; i += 1) {
+    const phase = t * 0.18 + i * 1.7;
+    const x = width * (0.14 + ((i * 37) % 72) / 100) + Math.sin(phase) * 3;
+    const y = height * (0.16 + ((i * 19) % 56) / 100) + Math.cos(phase) * 2;
+    ctx.fillStyle = `rgba(215, 183, 103, ${(0.05 + (i % 4) * 0.018) * intensity})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 1.3 + (i % 3) * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const vignette = ctx.createRadialGradient(centerX, centerY, width * 0.22, centerX, centerY, width * 0.62);
+  vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+  vignette.addColorStop(1, `rgba(0, 0, 0, ${0.34 * intensity})`);
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, width, height);
+  ctx.restore();
+}
+
 function drawHero(t) {
   if (!canvases.hero || canvases.hero.dataset.staticCover === "true") {
     return;
@@ -1373,26 +2075,32 @@ function drawHero(t) {
 function drawPractice(t) {
   const { ctx, width, height } = fitCanvas(canvases.practice);
   ctx.clearRect(0, 0, width, height);
-  drawSoftGrid(ctx, width, height);
 
   const video = $("#cameraVideo");
   const isLive = $(".camera-frame").classList.contains("live");
 
   if (!isLive) {
+    drawCaptureStage(ctx, width, height, t);
     const standard = skeletonPoints(width * 0.46, height, t + 0.45, "cloud");
     const shifted = Object.fromEntries(
       Object.entries(standard).map(([key, [x, y]]) => [key, [x + width * 0.19, y]])
     );
     drawSkeleton(ctx, shifted, {
       lineWidth: 4,
-      line: "rgba(194,139,50,0.55)",
-      dot: "rgba(255,255,255,0.86)",
-      shadow: "rgba(194,139,50,0.2)",
-      blur: 8,
+      line: "rgba(215,183,103,0.56)",
+      dot: "rgba(255,250,232,0.86)",
+      shadow: "rgba(215,183,103,0.3)",
+      blur: 10,
     });
 
     const user = skeletonPoints(width, height, t + state.practiceTick * 0.08, "cloud");
-    drawSkeleton(ctx, user, { lineWidth: 6, line: "rgba(255,255,255,0.86)", dot: "#d4a64b" });
+    drawSkeleton(ctx, user, {
+      lineWidth: 6,
+      line: "rgba(255,250,232,0.9)",
+      dot: "#d9a84b",
+      shadow: "rgba(215,183,103,0.5)",
+      blur: 18,
+    });
 
     ctx.save();
     ctx.strokeStyle = "rgba(212,166,75,0.42)";
@@ -1489,7 +2197,7 @@ function drawStandardCanvas(canvas, t) {
     return;
   }
 
-  drawSoftGrid(ctx, width, height);
+  drawCaptureStage(ctx, width, height, t, { intensity: 0.88 });
   const points = skeletonPoints(width, height * 0.86, t + 0.35, "cloud");
   const shifted = Object.fromEntries(
     Object.entries(points).map(([key, [x, y]]) => [key, [x, y + height * 0.06]])
@@ -1515,12 +2223,12 @@ function drawTraining(t) {
   if (!state.training.active || !canvases.training) return;
   const { ctx, width, height } = fitCanvas(canvases.training);
   ctx.clearRect(0, 0, width, height);
-  drawSoftGrid(ctx, width, height);
 
   const video = $("#trainingVideo");
   const hasTrainingInput = Boolean(video?.srcObject || state.training.objectUrl || video?.currentSrc);
   const hasPlayableFrame = hasTrainingInput && state.pose.live && video.readyState >= 2;
   if (!hasPlayableFrame) {
+    drawCaptureStage(ctx, width, height, t);
     $("#trainingPoseState").textContent = "等待输入";
     ctx.save();
     ctx.fillStyle = "rgba(255,255,255,0.86)";
@@ -1535,78 +2243,70 @@ function drawTraining(t) {
   const liveLandmarks = detectLivePose(video, "user");
   if (liveLandmarks) {
     drawPoseLandmarks(ctx, liveLandmarks, width, height, { mirror: true });
+    const features = extractPoseFeatures(liveLandmarks);
+    if (features) {
+      state.training.confidence = Math.round(Math.max(0, Math.min(1, features.visibility || 0)) * 100);
+      updateTrainingSessionUI();
+    }
     if (!state.runningPractice) {
       $("#trainingPoseState").textContent = "Pose 预识别";
-      $("#trainingCoachTip").textContent = "已识别到人体骨架，点击开始训练后开始评分。";
-      ctx.save();
-      ctx.fillStyle = "rgba(255,255,255,0.86)";
-      ctx.font = "20px Microsoft YaHei, Arial";
-      ctx.fillText("已识别到人体骨架，点击开始训练后开始评分", 32, height - 36);
-      ctx.restore();
+      $("#trainingCoachTip").textContent = "骨架已识别，可以开始训练。";
       return;
     }
-    const features = extractPoseFeatures(liveLandmarks);
     if (features && performance.now() - state.pose.lastScoreAt > 480) {
       state.scores = scoreLivePose(features);
       state.pose.lastScoreAt = performance.now();
-      const referenceLabel =
-        state.selectedMove.id === "yunshou" && state.standard.ready ? "正在对比预制云手标准骨架" : "标准骨架准备中";
+      recordTrainingSample(features, state.scores);
       $("#trainingPoseState").textContent = "Pose 正在识别";
-      updateRealtimeCoachTip("training", `${referenceLabel}：`);
+      updateRealtimeCoachTip("training");
       updateScores();
     }
     return;
   }
 
-  ctx.save();
-  ctx.fillStyle = "rgba(255,255,255,0.86)";
-  ctx.font = "20px Microsoft YaHei, Arial";
-  const poseWaitingText = state.pose.ready
-    ? "等待人体骨架识别，请保持全身入镜"
-    : "Pose 模型加载中，加载后会先预识别骨架";
   $("#trainingPoseState").textContent = state.pose.ready ? "等待人体入镜" : "Pose 加载中";
-  ctx.fillText(poseWaitingText, 32, height - 36);
-  ctx.restore();
 }
 
 function drawPush(t) {
   const { ctx, width, height } = fitCanvas(canvases.push);
   ctx.clearRect(0, 0, width, height);
-  drawInkArc(ctx, width, height, t + 1.4);
-  const points = skeletonPoints(width, height, t * 1.2, "push");
-  drawSkeleton(ctx, points, { lineWidth: 7, line: "rgba(255,255,255,0.88)", dot: "#f0bb4c" });
-
-  ctx.save();
-  ctx.fillStyle = "rgba(255,255,255,0.18)";
-  ctx.beginPath();
-  ctx.ellipse(width * 0.5, height * 0.86, 190, 28, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
+  drawCaptureStage(ctx, width, height, t + 1.4);
+  const points = scalePushPoints(skeletonPoints(width, height, t * 1.2, "push"), width, height);
+  drawPushBodyVolume(ctx, points, width, height, t);
+  drawSkeleton(ctx, points, {
+    lineWidth: 3.4,
+    line: "rgba(255,250,232,0.74)",
+    dot: "#e6b24a",
+    dotRadius: 5.4,
+    head: "#0d1913",
+    headRadius: 20,
+    headStroke: "rgba(244, 207, 119, 0.92)",
+    headStrokeWidth: 2.2,
+    shadow: "rgba(215,183,103,0.36)",
+    blur: 12,
+  });
+  drawPushTelemetry(ctx, points, width, height, t);
+  positionPushHotspots(points, width, height);
 }
 
 function drawAvatar(t) {
   const { ctx, width, height } = fitCanvas(canvases.avatar);
   ctx.clearRect(0, 0, width, height);
-  drawSoftGrid(ctx, width, height);
-  ctx.save();
-  ctx.globalAlpha = 0.42;
-  for (let i = 9; i > 0; i -= 1) {
-    const ghost = skeletonPoints(width, height, t - i * 0.17, "avatar");
-    drawSkeleton(ctx, ghost, {
-      lineWidth: 3,
-      line: "rgba(177,214,203,0.26)",
-      dot: "rgba(255,255,255,0.24)",
-      shadow: "transparent",
-      blur: 0,
-    });
-  }
-  ctx.restore();
+  drawCaptureStage(ctx, width, height, t);
   const points = skeletonPoints(width, height, t, "avatar");
-  drawSkeleton(ctx, points, { lineWidth: 5, line: "rgba(255,255,255,0.86)", dot: "#d9a84b" });
+  drawSkeleton(ctx, points, {
+    lineWidth: 5.4,
+    line: "rgba(255,250,232,0.9)",
+    dot: "#d9a84b",
+    shadow: "rgba(215,183,103,0.5)",
+    blur: 22,
+  });
 
   ctx.save();
-  ctx.strokeStyle = "rgba(194,154,70,0.48)";
-  ctx.lineWidth = 3;
+  ctx.strokeStyle = "rgba(215,183,103,0.56)";
+  ctx.lineWidth = 2.8;
+  ctx.shadowColor = "rgba(215,183,103,0.28)";
+  ctx.shadowBlur = 12;
   ctx.beginPath();
   for (let i = 0; i < 80; i += 1) {
     const x = width * 0.5 + Math.sin(t - i * 0.07) * (90 + i * 0.36);
@@ -1852,9 +2552,9 @@ function updatePracticeUI() {
   $("#trainingStandardCue").textContent = useLocalStandardVideo
     ? "标准视频使用预制骨架模板，不再实时识别，评分会更稳定。"
     : state.selectedMove.keypoints.join("，") + "。";
-  $("#trainingCoachTip").textContent = useLocalStandardVideo
-    ? buildPracticeCoachTip("右侧为预制云手标准骨架：")
-    : buildPracticeCoachTip();
+  if (!state.runningPractice) {
+    $("#trainingCoachTip").textContent = "保持全身入镜，开始训练后自动分析动作。";
+  }
   $("#practiceProgress").style.width = `${state.progress}%`;
   $("#practiceProgressText").textContent = `${state.progress}%`;
   $("#trainingProgress").style.width = `${state.progress}%`;
@@ -1891,11 +2591,19 @@ function tickPractice() {
   }
   if (state.progress >= 100) {
     state.runningPractice = false;
+    state.training.lastFrameAt = 0;
+    cancelLiveCoachRequest("训练完成，正在生成训练计划");
+    state.training.summary = buildTrainingSessionSummary();
     state.unlocked.add(state.selectedMove.unlock);
+    $("#trainingPauseButton").textContent = "训练完成";
+    renderTrainingCoachPlan(buildLocalCoachPlan(buildCoachContext("training")));
+    setTrainingCoachTab("realtime");
+    requestCoachAdvice("training");
     toast(`${state.selectedMove.name}训练完成，已生成文化解锁`);
     renderUnlocked();
   }
   updatePracticeUI();
+  updateTrainingSessionUI();
   setTimeout(tickPractice, 900);
 }
 
@@ -2296,8 +3004,9 @@ async function loadSavedCalibration() {
 
 function openTrainingOverlay(source) {
   state.training.active = true;
-  state.training.started = false;
   state.training.source = source;
+  state.progress = 0;
+  resetTrainingSessionData();
   state.runningPractice = false;
   state.pose.live = false;
   state.pose.history = [];
@@ -2313,13 +3022,19 @@ function openTrainingOverlay(source) {
   $("#trainingCameraState").textContent = source === "upload" ? "等待视频载入" : "等待摄像头授权";
   $("#trainingPoseState").textContent = "等待输入";
   $("#trainingPauseButton").textContent = "开始训练";
+  syncCoachControls();
+  setLiveCoachStatus("等待训练开始", "idle");
   updatePracticeUI();
+  renderTrainingCoachPlan(buildLocalCoachPlan(buildCoachContext("training")));
+  refreshCoachAvailability();
   prepareStandardVideo(true);
 }
 
 function closeTrainingOverlay() {
+  cancelLiveCoachRequest("实时分析已结束");
   state.training.active = false;
   state.training.started = false;
+  state.training.lastFrameAt = 0;
   state.runningPractice = false;
   $("#trainingOverlay").classList.remove("active");
   $("#trainingOverlay").setAttribute("aria-hidden", "true");
@@ -2347,6 +3062,7 @@ function closeTrainingOverlay() {
   state.pose.streams.user.lastVideoTime = -1;
   state.pose.streams.user.landmarks = null;
   state.pose.live = false;
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
 }
 
 function playBeat() {
@@ -2487,9 +3203,16 @@ async function openUploadTraining(file) {
 }
 
 function makeReport() {
-  const avg = averageScore();
+  const session = buildTrainingSessionSummary();
+  state.training.summary = session;
+  if (session.sampleCount) {
+    state.scores = session.averageScores.slice();
+  }
+  const avg = session.sampleCount ? session.overallScore : averageScore();
   const lowestIndex = state.scores.indexOf(Math.min(...state.scores));
-  $("#reportSummary").textContent = `本次训练综合评分为 ${avg} 分。${state.selectedMove.name}整体完成度较好，${scoreLabels[lowestIndex]}仍需加强。建议下一轮重点练习${state.selectedMove.keypoints[0]}。`;
+  const durationText = session.durationSeconds ? `，有效训练 ${formatTrainingTime(session.durationSeconds * 1000)}` : "";
+  const sampleText = session.sampleCount ? `，完成 ${session.sampleCount} 次姿态采样` : "";
+  $("#reportSummary").textContent = `本次${state.selectedMove.name}综合评分为 ${avg} 分${durationText}${sampleText}。主要短板是${scoreLabels[lowestIndex]}，下一轮重点练习${state.selectedMove.keypoints[0]}。`;
   state.unlocked.add("郑州数字文旅");
   renderUnlocked();
   renderSuggestions();
@@ -2501,6 +3224,7 @@ function makeReport() {
 
 function buildCoachContext(source) {
   const scoreDetail = Object.fromEntries(scoreLabels.map((label, index) => [label, state.scores[index]]));
+  const session = state.training.summary || buildTrainingSessionSummary();
   return {
     source,
     move: {
@@ -2514,6 +3238,7 @@ function buildCoachContext(source) {
     scoreDetail,
     overallScore: averageScore(),
     progress: state.progress,
+    session,
     pushHands: {
       score: state.push.score,
       combo: state.push.combo,
@@ -2530,76 +3255,145 @@ function localCoachText(context) {
   const weakest = scoreLabels[weakestIndex] || "重心稳定性";
   const moveName = context.move.name;
   const keypoint = context.move.keypoints[0] || "腰胯带动";
-  return `本次${moveName}综合评分为 ${context.overallScore} 分，主要短板是${weakest}。建议先降低动作速度，确认重心转换后再带动手臂运行。\n\n下一轮重点练习“${keypoint}”：每次转换时停留半拍，观察肩、胯、膝是否同向协调。\n\n当前为本地建议模式；配置大模型密钥后，这里会自动切换为真实 AI 教练生成。`;
+  return `本次${moveName}综合评分为 ${context.overallScore} 分，主要短板是${weakest}。建议先降低动作速度，确认重心转换后再带动手臂运行。\n\n下一轮重点练习“${keypoint}”：每次转换时停留半拍，观察肩、胯、膝是否同向协调。\n\nAI 教练会结合后续动作采样持续更新纠偏重点。`;
 }
 
-function queueCoachEnhancement(source = "training") {
-  if (source !== "training" || !state.training.active) return;
-  const now = performance.now();
-  const signature = `${state.selectedMove.id}:${state.scores.map((score) => Math.round(score / 4) * 4).join("-")}`;
-  if (state.coach.modelInFlight || signature === state.coach.lastModelSignature || now - state.coach.lastModelAt < 14000) return;
+function buildRealtimeCoachContext() {
+  const context = buildCoachContext("training");
+  const recentSamples = state.training.scoreSamples.slice(-24);
+  if (!recentSamples.length) return { ...context, realtime: true };
+  const scores = scoreLabels.map((_, index) =>
+    Math.round(recentSamples.reduce((sum, sample) => sum + Number(sample[index] || 0), 0) / recentSamples.length)
+  );
+  const weakestIndex = scores.indexOf(Math.min(...scores));
+  return {
+    ...context,
+    realtime: true,
+    scores,
+    scoreDetail: Object.fromEntries(scoreLabels.map((label, index) => [label, scores[index]])),
+    overallScore: Math.round(scores.reduce((sum, score) => sum + score, 0) / scores.length),
+    session: {
+      ...context.session,
+      sampleCount: state.training.sampleCount,
+      confidence: state.training.confidence,
+      primaryIssue: scoreLabels[weakestIndex],
+      phase: state.training.phase,
+    },
+  };
+}
 
+function queueCoachEnhancement(source = "training", force = false) {
+  if (
+    source !== "training" ||
+    !state.training.active ||
+    !state.runningPractice ||
+    !state.coach.liveEnabled ||
+    !state.coach.available
+  ) {
+    return;
+  }
+
+  if (
+    state.training.sampleCount === 0 ||
+    (!force && state.training.sampleCount < state.coach.minModelSamples) ||
+    state.training.confidence < 70
+  ) {
+    setLiveCoachStatus("正在积累稳定动作样本", "ready");
+    return;
+  }
+
+  const now = performance.now();
+  const context = buildRealtimeCoachContext();
+  const signature = `${state.selectedMove.id}:${state.training.phase}:${context.scores
+    .map((score) => Math.round(score / 3) * 3)
+    .join("-")}`;
+  const elapsed = now - state.coach.lastModelAt;
+  const repeatedTooSoon = signature === state.coach.lastModelSignature && elapsed < state.coach.analysisIntervalMs * 2;
+  if (!force && (state.coach.modelInFlight || elapsed < state.coach.analysisIntervalMs || repeatedTooSoon)) return;
+  if (state.coach.modelInFlight) cancelLiveCoachRequest("正在重新分析当前动作");
+
+  const controller = new AbortController();
+  const requestId = ++state.coach.modelRequestId;
+  const timeoutId = window.setTimeout(() => controller.abort(), 10000);
+  state.coach.modelAbortController = controller;
   state.coach.modelInFlight = true;
   state.coach.lastModelAt = now;
   state.coach.lastModelSignature = signature;
-  $("#trainingCoachMode").textContent = "规则实时 + 模型增强中";
-
-  const context = {
-    ...buildCoachContext("training"),
-    realtime: true,
-    instruction: "请只返回 1 句中文短建议，28 字以内，直接说纠错动作，不要分段。",
-  };
+  $("#trainingCoachMode").textContent = `${state.coach.model} · 正在分析`;
+  setLiveCoachStatus(`分析最近 ${Math.min(24, state.training.scoreSamples.length)} 次采样`, "thinking");
 
   fetch("/api/coach", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(context),
+    signal: controller.signal,
   })
     .then((response) => {
       if (!response.ok) throw new Error(`接口状态 ${response.status}`);
       return response.json();
     })
     .then((data) => {
-      if (data.mode === "model" && data.advice) {
-        const compact = compactCoachText(data.advice, 48);
-        $("#trainingCoachMode").textContent = "规则实时 + 模型增强";
-        $("#trainingAiCoachText").textContent = compact;
-        speakCoachTip(compact);
-      } else {
-        $("#trainingCoachMode").textContent = "规则实时建议";
-      }
+      if (requestId !== state.coach.modelRequestId || !state.training.active) return;
+      const plan = renderTrainingCoachPlan(data.plan, context);
+      const realtimeCue = compactCoachText(plan.realtimeCue || data.advice, 36);
+      if (data.mode !== "model" || !realtimeCue) throw new Error(data.error || "模型未返回有效建议");
+      state.coach.modelFailureCount = 0;
+      state.coach.lastModelCue = realtimeCue;
+      state.coach.lastModelReceivedAt = performance.now();
+      state.coach.lastTip = realtimeCue;
+      state.coach.lastTipAt = performance.now();
+      $("#trainingCoachMode").textContent = `${data.model || state.coach.model} · 实时指导`;
+      $("#trainingCoachTip").textContent = realtimeCue;
+      setLiveCoachStatus("AI 建议已更新，继续观察动作", "ready");
+      speakCoachTip(realtimeCue, true);
     })
-    .catch(() => {
-      $("#trainingCoachMode").textContent = "规则实时建议";
+    .catch((error) => {
+      if (requestId !== state.coach.modelRequestId || error.name === "AbortError") return;
+      state.coach.modelFailureCount += 1;
+      const fallbackTip = buildRealtimeCoachTip();
+      $("#trainingCoachMode").textContent = "模型暂不可用 · 本地兜底";
+      $("#trainingCoachTip").textContent = fallbackTip;
+      setLiveCoachStatus(
+        state.coach.modelFailureCount >= 2 ? "模型连接异常，继续使用本地纠错" : "本轮请求失败，稍后自动重试",
+        "fallback"
+      );
+      speakCoachTip(fallbackTip, true);
     })
     .finally(() => {
+      window.clearTimeout(timeoutId);
+      if (requestId !== state.coach.modelRequestId) return;
+      state.coach.modelAbortController = null;
       state.coach.modelInFlight = false;
     });
 }
 
-function setCoachResult(source, mode, text) {
-  const modeLabel = mode === "model" ? "大模型生成" : mode === "fallback" ? "模型异常，已兜底" : "本地建议模式";
+function setCoachResult(source, mode, text, plan = null, context = buildCoachContext(source)) {
+  const modeLabel = mode === "model" ? "大模型训练建议" : mode === "fallback" ? "模型异常 · 本地兜底" : "本地规则教练";
   if (source === "report") {
     $("#reportCoachMode").textContent = modeLabel;
     $("#reportCoachText").textContent = text;
+  } else if (source === "training") {
+    $("#trainingCoachMode").textContent = modeLabel;
+    renderTrainingCoachPlan(plan || buildLocalCoachPlan(context), context);
   } else {
     $("#coachMode").textContent = modeLabel;
     $("#aiCoachText").textContent = text;
-    $("#trainingCoachMode").textContent = modeLabel;
-    $("#trainingAiCoachText").textContent = text;
   }
 }
 
 async function requestCoachAdvice(source = "practice") {
   const button = source === "report" ? $("#askReportCoach") : state.training.active ? $("#trainingAskCoach") : $("#askCoach");
-  const context = buildCoachContext(source === "training" ? "practice" : source);
+  const context = buildCoachContext(source);
+  const localPlan = buildLocalCoachPlan(context);
+  if (!button) return;
   button.disabled = true;
-  button.textContent = "增强中";
-  setCoachResult(source, "local", localCoachText(context));
+  button.textContent = "AI 分析中";
+  setCoachResult(source, state.coach.available ? "model" : "local", localCoachText(context), localPlan, context);
   if (source === "training") {
     const realtimeTip = buildRealtimeCoachTip();
     $("#trainingCoachTip").textContent = realtimeTip;
     speakCoachTip(realtimeTip, true);
+    setTrainingCoachTab("realtime");
   }
 
   try {
@@ -2610,14 +3404,14 @@ async function requestCoachAdvice(source = "practice") {
     });
     if (!response.ok) throw new Error(`接口状态 ${response.status}`);
     const data = await response.json();
-    setCoachResult(source, data.mode || "local", data.advice || localCoachText(context));
+    setCoachResult(source, data.mode || "local", data.advice || localCoachText(context), data.plan || localPlan, context);
     toast(data.mode === "model" ? "大模型建议已生成" : "本地 AI 建议已生成");
   } catch (error) {
-    setCoachResult(source, "fallback", localCoachText(context));
+    setCoachResult(source, "fallback", localCoachText(context), localPlan, context);
     toast("大模型接口暂不可用，已使用本地建议");
   } finally {
     button.disabled = false;
-    button.textContent = source === "report" ? "生成深度建议" : "生成建议";
+    button.textContent = source === "report" ? "生成深度建议" : source === "training" ? "立即分析" : "生成建议";
   }
 }
 
@@ -2709,6 +3503,169 @@ function generateAvatar() {
   toast("数字小人已生成");
 }
 
+function currentPushDifficulty() {
+  return pushDifficulties[state.push.mode] || pushDifficulties.beginner;
+}
+
+function clearPushNextTimer() {
+  if (state.push.nextTimer) {
+    clearTimeout(state.push.nextTimer);
+    state.push.nextTimer = null;
+  }
+}
+
+function updatePushSessionUi() {
+  const completed = Math.min(Math.max(state.push.round - 1, 0), state.push.maxRounds);
+  const progress = $("#pushRoundProgress");
+  const best = $("#bestReaction");
+  const startButton = $("#startPush");
+  if (progress) progress.textContent = `${completed} / ${state.push.maxRounds}`;
+  if (best) best.textContent = state.push.bestReaction == null ? "--" : `${state.push.bestReaction.toFixed(2)}s`;
+  $$("[data-push-difficulty]").forEach((button) => {
+    const selected = button.dataset.pushDifficulty === state.push.mode;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    button.disabled = state.push.sessionActive;
+  });
+  if (startButton) startButton.disabled = state.push.sessionActive;
+}
+
+function setPushDifficulty(mode) {
+  if (!pushDifficulties[mode]) return;
+  if (state.push.sessionActive) {
+    toast("本局结束后可切换难度");
+    return;
+  }
+  state.push.mode = mode;
+  updatePushSessionUi();
+  if (!state.push.sessionActive && !state.push.active) {
+    const difficulty = currentPushDifficulty();
+    $("#pushFeedback").textContent = `${difficulty.label}模式已就绪。点击开始后完成 ${state.push.maxRounds} 回合听劲判断。`;
+  }
+}
+
+function resetPushSession() {
+  clearPushNextTimer();
+  const mode = state.push.mode;
+  Object.assign(state.push, {
+    score: 0,
+    combo: 0,
+    total: 0,
+    success: 0,
+    round: 1,
+    maxRounds: 8,
+    mode,
+    sessionActive: true,
+    finished: false,
+    current: null,
+    active: false,
+    startedAt: 0,
+    duration: currentPushDifficulty().duration,
+    logs: [],
+    lastReaction: 0,
+    bestReaction: null,
+    reactionTotal: 0,
+    reactionSamples: 0,
+    nextTimer: null,
+  });
+  $("#lastReaction").textContent = "--";
+  $("#pushTarget").textContent = "等待开始";
+  $("#pushCountdown").textContent = "--";
+  $("#roundName").textContent = `第 1 / ${state.push.maxRounds} 回合`;
+  $("#attackName").textContent = "等待出招";
+  $("#attackHint").textContent = "观察来势，判断力点，选择化解部位。";
+  $("#startPush").textContent = "对练进行中";
+  $("#pushFeedback").textContent = "本局开始。先看招式名称和来势提示，再点击对应部位。";
+  $("#pushTimer").style.width = "100%";
+  $("#pushTimer").parentElement?.classList.remove("danger");
+  updatePushResult("听劲准备");
+  setPushGameState("", null);
+  updatePushStats();
+  updatePushSessionUi();
+  renderPushLog();
+}
+
+function pushRoundDuration() {
+  const difficulty = currentPushDifficulty();
+  return Math.max(
+    difficulty.minDuration,
+    difficulty.duration - Math.min(state.push.round, 14) * difficulty.roundStep - state.push.combo * difficulty.comboStep
+  );
+}
+
+function shouldRevealPushTarget(elapsed = 0) {
+  const difficulty = currentPushDifficulty();
+  if (difficulty.reveal === "always") return true;
+  if (difficulty.reveal === "never") return false;
+  return elapsed / Math.max(state.push.duration, 1) >= 0.52;
+}
+
+function updatePushTargetReveal(elapsed = 0) {
+  if (!state.push.current) return;
+  const difficulty = currentPushDifficulty();
+  const revealed = shouldRevealPushTarget(elapsed);
+  $("#pushTarget").textContent = revealed
+    ? state.push.current.target
+    : difficulty.reveal === "never"
+      ? "自行判断"
+      : "听劲判断";
+  setPushGameState("active", revealed ? state.push.current.target : null);
+  updatePushTactics(state.push.current, revealed);
+}
+
+function gradePushReaction(elapsed, duration) {
+  const ratio = elapsed / Math.max(duration, 1);
+  if (ratio <= 0.32) return { label: "快", bonus: 8, note: "抢到先机" };
+  if (ratio <= 0.62) return { label: "稳", bonus: 5, note: "判断稳定" };
+  return { label: "迟", bonus: 1, note: "反应偏慢" };
+}
+
+function recordPushReaction(elapsed) {
+  const seconds = elapsed / 1000;
+  state.push.bestReaction = state.push.bestReaction == null ? seconds : Math.min(state.push.bestReaction, seconds);
+  state.push.reactionTotal += seconds;
+  state.push.reactionSamples += 1;
+}
+
+function schedulePushNext(delay = 1100) {
+  clearPushNextTimer();
+  state.push.nextTimer = setTimeout(() => {
+    state.push.nextTimer = null;
+    if (!state.push.sessionActive) return;
+    if (state.push.round > state.push.maxRounds) {
+      finishPushSession();
+    } else {
+      nextAttack();
+    }
+  }, delay);
+}
+
+function finishPushSession() {
+  clearPushNextTimer();
+  state.push.active = false;
+  state.push.sessionActive = false;
+  state.push.finished = true;
+  const rate = state.push.total ? Math.round((state.push.success / state.push.total) * 100) : 0;
+  const avg =
+    state.push.reactionSamples > 0 ? `${(state.push.reactionTotal / state.push.reactionSamples).toFixed(2)}s` : "--";
+  const advice =
+    rate >= 80
+      ? "判断很稳，可以提高到下一档难度。"
+      : rate >= 55
+        ? "继续练习腰胯和手腕的来势区分。"
+        : "先用入门模式熟悉五个化解部位。";
+  $("#pushFeedback").textContent = `本局完成：命中 ${state.push.success}/${state.push.total}，平均反应 ${avg}，成功率 ${rate}%。${advice}`;
+  $("#startPush").textContent = "再练一局";
+  $("#pushTarget").textContent = "本局完成";
+  $("#pushCountdown").textContent = "--";
+  $("#pushTimer").style.width = "0%";
+  $("#pushTimer").parentElement?.classList.remove("danger");
+  updatePushResult("本局完成");
+  setPushGameState("", null);
+  updatePushSessionUi();
+  renderPushLog();
+}
+
 function renderPushLog() {
   const node = $("#pushLog");
   if (!node) return;
@@ -2731,11 +3688,20 @@ function renderPushLog() {
   `;
 }
 
-function updatePushTactics(attack) {
+function updatePushTactics(attack, revealed = shouldRevealPushTarget(0)) {
   if (!attack) return;
+  const difficulty = currentPushDifficulty();
   $("#pushIntent").textContent = attack.name;
-  $("#pushDefense").textContent = `守 ${attack.target}`;
-  $("#pushBreath").textContent = attack.target === "腰胯" ? "沉胯后化" : "松肩听劲";
+  $("#pushDefense").textContent = revealed
+    ? `守 ${attack.target}`
+    : difficulty.reveal === "never"
+      ? "自行判断"
+      : "后半程提示";
+  $("#pushBreath").textContent = revealed
+    ? attack.target === "腰胯"
+      ? "沉胯后化"
+      : "松肩听劲"
+    : "松肩沉胯";
 }
 
 function setPushGameState(status, targetPart) {
@@ -2859,6 +3825,132 @@ updatePushTimer = function (now) {
   }
 };
 
+nextAttack = function () {
+  if (!state.push.sessionActive) state.push.sessionActive = true;
+  if (state.push.round > state.push.maxRounds) {
+    finishPushSession();
+    return;
+  }
+
+  const previous = state.push.current;
+  const pool = attacks.length > 1 ? attacks.filter((attack) => attack.name !== previous?.name) : attacks;
+  const attack = pool[Math.floor(Math.random() * pool.length)];
+  const difficulty = currentPushDifficulty();
+  state.push.duration = pushRoundDuration();
+  state.push.current = attack;
+  state.push.active = true;
+  state.push.finished = false;
+  state.push.startedAt = performance.now();
+
+  $("#roundName").textContent = `第 ${state.push.round} / ${state.push.maxRounds} 回合`;
+  $("#attackName").textContent = attack.name;
+  $("#attackHint").textContent = attack.hint;
+  $("#pushFeedback").textContent =
+    difficulty.reveal === "always"
+      ? `观察来势，在倒计时内点击“${attack.target}”完成化解。`
+      : difficulty.reveal === "late"
+        ? "先判断来势，后半程会给出化解点提示。"
+        : "挑战模式不直接给答案，只根据来势和提示判断化解点。";
+  $("#pushTimer").style.width = "100%";
+  $("#pushTimer").parentElement?.classList.remove("danger");
+  $("#pushCountdown").textContent = `${(state.push.duration / 1000).toFixed(1)}s`;
+  $("#lastReaction").textContent = "--";
+  $("#startPush").textContent = "对练进行中";
+  updatePushTargetReveal(0);
+  updatePushResult("听劲中");
+  updatePushTactics(attack);
+  updatePushSessionUi();
+};
+
+handleHotspot = function (part) {
+  if (!state.push.active || !state.push.current) {
+    toast("先开始对练");
+    return;
+  }
+
+  const elapsed = performance.now() - state.push.startedAt;
+  const onTime = elapsed <= state.push.duration;
+  const correct = part === state.push.current.target && onTime;
+  const reactionSeconds = elapsed / 1000;
+  const reaction = `${reactionSeconds.toFixed(2)}s`;
+  const grade = gradePushReaction(elapsed, state.push.duration);
+  const clicked = $(`.hotspot[data-hotspot="${part}"]`);
+  const target = state.push.current.target;
+  const difficulty = currentPushDifficulty();
+
+  state.push.total += 1;
+  if (correct) {
+    state.push.success += 1;
+    state.push.combo += 1;
+    recordPushReaction(elapsed);
+    const scoreGain = Math.round((12 + grade.bonus + state.push.combo * 2) * difficulty.scoreScale);
+    state.push.score += scoreGain;
+    state.unlocked.add("借力化力");
+    $("#pushFeedback").textContent = `化解成功，反应 ${reaction}（${grade.label}）。${grade.note}，本轮 +${scoreGain}。${state.push.current.culture}`;
+    setPushGameState("success", target);
+    if (clicked) clicked.classList.add("hit");
+    updatePushResult("命中", "success");
+    state.push.logs.unshift({
+      ok: true,
+      round: `第 ${state.push.round} 回合`,
+      text: `命中 ${part}，${grade.label}，连击 +${state.push.combo}`,
+      time: reaction,
+    });
+  } else {
+    state.push.combo = 0;
+    $("#pushFeedback").textContent = `化解偏差，反应 ${reaction}。你点击了 ${part}，正确应对为 ${target}，先稳结构再转换。`;
+    setPushGameState("miss", target);
+    if (clicked) clicked.classList.add("miss");
+    updatePushResult("偏差", "miss");
+    state.push.logs.unshift({
+      ok: false,
+      round: `第 ${state.push.round} 回合`,
+      text: `点击 ${part}，正确部位 ${target}`,
+      time: reaction,
+    });
+  }
+
+  $("#lastReaction").textContent = reaction;
+  state.push.active = false;
+  state.push.round += 1;
+  updatePushStats();
+  updatePushSessionUi();
+  renderPushLog();
+  renderUnlocked();
+  schedulePushNext(state.push.round > state.push.maxRounds ? 900 : 1250);
+};
+
+updatePushTimer = function (now) {
+  if (!state.push.active || !state.push.current) return;
+  const elapsed = now - state.push.startedAt;
+  const pct = Math.max(0, 100 - (elapsed / state.push.duration) * 100);
+  $("#pushTimer").style.width = `${pct}%`;
+  $("#pushCountdown").textContent = `${Math.max(0, (state.push.duration - elapsed) / 1000).toFixed(1)}s`;
+  $("#pushTimer").parentElement?.classList.toggle("danger", pct <= 35);
+  updatePushTargetReveal(elapsed);
+
+  if (pct <= 0) {
+    state.push.active = false;
+    state.push.total += 1;
+    state.push.combo = 0;
+    $("#pushFeedback").textContent = `反应超时。${state.push.current.target} 是本轮关键部位，下一轮先看重心和来势方向。`;
+    $("#lastReaction").textContent = "超时";
+    setPushGameState("miss", state.push.current.target);
+    updatePushResult("超时", "miss");
+    state.push.logs.unshift({
+      ok: false,
+      round: `第 ${state.push.round} 回合`,
+      text: `反应超时，关键部位 ${state.push.current.target}`,
+      time: "超时",
+    });
+    state.push.round += 1;
+    updatePushStats();
+    updatePushSessionUi();
+    renderPushLog();
+    schedulePushNext(state.push.round > state.push.maxRounds ? 900 : 1100);
+  }
+};
+
 updateCultureCard = function (name) {
   const base = cultureCards[name];
   const detail = cultureDetails[name];
@@ -2938,6 +4030,18 @@ function bindEvents() {
     const hotspot = event.target.closest("[data-hotspot]");
     if (hotspot) handleHotspot(hotspot.dataset.hotspot);
 
+    const pushDifficulty = event.target.closest("[data-push-difficulty]");
+    if (pushDifficulty) {
+      setPushDifficulty(pushDifficulty.dataset.pushDifficulty);
+      return;
+    }
+
+    const coachTab = event.target.closest("[data-coach-tab]");
+    if (coachTab) {
+      setTrainingCoachTab(coachTab.dataset.coachTab);
+      return;
+    }
+
     const culture = event.target.closest("[data-culture]");
     if (culture) updateCultureCard(culture.dataset.culture);
   });
@@ -2984,6 +4088,10 @@ function bindEvents() {
   $("#musicButton").addEventListener("click", toggleMusic);
   $("#trainingMusicButton").addEventListener("click", toggleMusic);
   $("#trainingPauseButton").addEventListener("click", () => {
+    if (state.training.started && state.progress >= 100) {
+      state.progress = 0;
+      resetTrainingSessionData();
+    }
     if (!state.training.started || !state.runningPractice) {
       const video = $("#trainingVideo");
       const hasInput = Boolean(video?.srcObject || state.training.objectUrl || video?.currentSrc);
@@ -2995,7 +4103,17 @@ function bindEvents() {
       const firstStart = !state.training.started;
       state.training.started = true;
       state.runningPractice = true;
-      $("#trainingPauseButton").textContent = "暂停";
+      state.training.lastFrameAt = performance.now();
+      $("#trainingPauseButton").textContent = "暂停训练";
+      setLiveCoachStatus(
+        state.coach.available && state.coach.liveEnabled ? "正在积累稳定动作样本" : "使用本地规则实时纠错",
+        state.coach.available && state.coach.liveEnabled ? "ready" : "fallback"
+      );
+      if (firstStart && state.coach.voiceEnabled) {
+        state.coach.lastTip = "AI 教练已启动，请保持全身入镜";
+        speakCoachTip(state.coach.lastTip, true);
+      }
+      updateTrainingSessionUI(true);
       if (firstStart && state.selectedMove.id === "yunshou") {
         state.audio.playing = true;
         state.audio.mode = "standard";
@@ -3010,14 +4128,25 @@ function bindEvents() {
     }
 
     state.runningPractice = false;
-    $("#trainingPauseButton").textContent = "继续";
+    state.training.lastFrameAt = 0;
+    cancelLiveCoachRequest("训练已暂停，实时分析同步暂停");
+    $("#trainingPauseButton").textContent = "继续训练";
+    updateTrainingSessionUI(true);
     const standardVideo = $("#standardVideo");
     if (standardVideo) standardVideo.pause();
     toast("训练已暂停");
   });
   $("#trainingReportButton").addEventListener("click", makeReport);
   $("#trainingVoiceButton").addEventListener("click", toggleCoachVoice);
-  $("#trainingAskCoach").addEventListener("click", () => requestCoachAdvice("training"));
+  $("#trainingRealtimeCoachButton").addEventListener("click", toggleRealtimeCoach);
+  $("#trainingAskCoach").addEventListener("click", () => {
+    if (state.runningPractice && state.coach.available && state.coach.liveEnabled) {
+      queueCoachEnhancement("training", true);
+      toast("正在分析最近一段动作");
+      return;
+    }
+    requestCoachAdvice("training");
+  });
   $("#standardDelay").addEventListener("click", () => adjustStandardSync(-0.25));
   $("#standardAdvance").addEventListener("click", () => adjustStandardSync(0.25));
   $("#standardSlower").addEventListener("click", () => adjustStandardSpeed(0.18));
@@ -3066,10 +4195,10 @@ function bindEvents() {
   $("#calibrationVideo").addEventListener("seeked", drawCalibrationCanvas);
 
   $("#startPush").addEventListener("click", () => {
-    if (!state.push.active) {
-      nextAttack();
-      toast("推手对练开始");
-    }
+    if (state.push.sessionActive || state.push.active) return;
+    resetPushSession();
+    nextAttack();
+    toast("推手对练开始");
   });
 
   $("#videoUpload").addEventListener("change", (event) => {
@@ -3112,8 +4241,47 @@ function observeSections() {
   $$("[data-panel]").forEach((panel) => observer.observe(panel));
 }
 
+function initRevealMotion() {
+  const revealItems = [
+    ...$$(".overview-section"),
+    ...$$(".feature-card"),
+    ...$$(".dashboard-card"),
+    ...$$(".training-loop span"),
+    ...$$(".module-visual-strip"),
+    ...$$(".practice-entry-grid article"),
+    ...$$(".push-dojo div"),
+    ...$$(".avatar-insight-grid div"),
+    ...$$(".course-card"),
+    ...$$(".culture-card"),
+    ...$$(".chart-panel"),
+    ...$$(".suggestion-list"),
+  ];
+  if (!revealItems.length) return;
+
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  revealItems.forEach((item, index) => {
+    item.classList.add("reveal-item");
+    item.style.transitionDelay = reduceMotion ? "0ms" : `${Math.min(index % 8, 5) * 55}ms`;
+    if (reduceMotion) item.classList.add("is-visible");
+  });
+  if (reduceMotion) return;
+
+  const revealObserver = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        entry.target.classList.add("is-visible");
+        revealObserver.unobserve(entry.target);
+      });
+    },
+    { rootMargin: "0px 0px -12% 0px", threshold: 0.12 }
+  );
+  revealItems.forEach((item) => revealObserver.observe(item));
+}
+
 function animate(now) {
   const t = now / 900;
+  updateTrainingSessionClock(now);
   drawHero(t);
   drawPractice(t);
   drawStandard(t);
@@ -3136,7 +4304,11 @@ function init() {
   renderAvatarProcess(0);
   updateCultureCard("陈家沟");
   updatePracticeUI();
+  updatePushSessionUi();
+  updateTrainingSessionUI(true);
+  refreshCoachAvailability();
   bindEvents();
+  initRevealMotion();
   showPage((location.hash || "#overview").slice(1), false);
   requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "auto" }));
   animationFrame = requestAnimationFrame(animate);
